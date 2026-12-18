@@ -202,3 +202,18 @@ data/lang-en.bin       the client's own language file (quest and task names)
 tests/                 the test suite (python3 tests/run_all.py)
 tools/smoke_session.py a scripted session over the real protocol
 ```
+
+## One port or two
+
+Falix publishes one port per app, so the game socket cannot rely on a second
+port being reachable. By default the public port now carries both: a small front
+door looks at the first bytes of every connection and sends HTTP to the web API,
+a `<policy-file-request/>` to a socket policy reply, and everything else to the
+game server. Every accept is logged as `wom.mux: accept from <ip>:<port>` plus
+the routing decision, so a run from the phone shows exactly what arrived.
+
+  WOM_SINGLE_PORT=1   (default) one public port for HTTP and the game socket
+  WOM_SINGLE_PORT=0   the old layout: HTTP on SERVER_PORT, game on WOM_TCP_PORT
+
+The game server still listens on WOM_TCP_PORT as well, so a host that does
+publish both ports keeps working either way.
