@@ -19,6 +19,7 @@ import threading
 
 from womserver import db
 from womserver.httpapi import serve, lang_size
+from womserver.mux import PortMux
 from womserver.tcp import GameServer
 
 
@@ -32,8 +33,22 @@ def main():
 
     db.init_db()
 
-    httpd = serve(public_host, tcp_port, port=http_port)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    # Falix publishes one port per app, so by default that single port carries
+    # both the HTTP API and the game socket: the mux looks at the first bytes of
+    # each connection and routes it. Set WOM_SINGLE_PORT=0 to go back to two.
+    single = os.environ.get("WOM_SINGLE_PORT", "1").strip().lower() not in ("0", "false", "no")
+    if single:
+        internal = int(os.environ.get("WOM_HTTP_INTERNAL_PORT") or (http_port + 20))
+        httpd = serve(public_host, http_port, host="127.0.0.1", port=internal)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        mux = PortMux("0.0.0.0", http_port, httpd.RequestHandlerClass,
+                      ("127.0.0.1", internal), ("127.0.0.1", tcp_port))
+        threading.Thread(target=mux.serve_forever, daemon=True).start()
+        logging.info("one public port: :%s carries HTTP and the game socket "
+                     "(http internal :%s, game :%s)", http_port, internal, tcp_port)
+    else:
+        httpd = serve(public_host, tcp_port, port=http_port)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     if public_host and public_host not in ("0.0.0.0", "::", "[::]", "localhost"):
         logging.info("advertising %s for the game socket", public_host)
