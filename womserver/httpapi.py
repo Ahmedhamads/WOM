@@ -323,8 +323,17 @@ def make_handler(public_host, tcp_port):
                     info = {}
                 device = (info.get("and_id") or info.get("ios_udid")
                           or info.get("mobile_udid") or "")
-                token = db.create_token(device)
-                self._note = "mobile:handshake device=%s" % (str(device)[:24] or "-")
+                fbid = info.get("fbid")
+                fb_token = info.get("fb_token")
+                player = None
+                if fbid:
+                    player = db.player_for_facebook(fbid)
+                    log.info("handshake with a Facebook id (%s): %s", str(fbid)[:24],
+                             "bound to player %s" % player["id"] if player else "not bound")
+                    if fb_token:
+                        self._note = "mobile:handshake fbid=%s (token seen)" % str(fbid)[:20]
+                token = db.create_token(device, player["id"] if player else None)
+                self._note = self._note or ("mobile:handshake device=%s" % (str(device)[:24] or "-"))
                 self._status = 200
                 self._size = self._json({"success": True, "data": {
                     "token": token,

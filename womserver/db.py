@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import random
 import secrets
 import sqlite3
 import threading
@@ -510,6 +511,11 @@ def init_db():
             kind TEXT NOT NULL,
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS fb_accounts (
+            fbid VARCHAR(64) PRIMARY KEY,
+            player_id INTEGER,
+            created_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS tokens (
             token VARCHAR(64) PRIMARY KEY,
             device TEXT,
@@ -667,6 +673,20 @@ def check_password(email, password):
     return p["id"] if p else None
 
 
+def new_player_id():
+    """A free player id.
+
+    Time-based ids collided: two guests arriving in the same second got the
+    same player. Pick at random and confirm it is unused.
+    """
+    c = _conn()
+    for _ in range(50):
+        candidate = random.randint(100000, 999999999)
+        if not c.execute("SELECT 1 FROM players WHERE id=?", (candidate,)).fetchone():
+            return candidate
+    raise RuntimeError("no free player id")
+
+
 def get_or_create_player(gameid, name="Player"):
     c = _conn()
     row = c.execute("SELECT * FROM players WHERE id=?", (gameid,)).fetchone()
@@ -735,11 +755,39 @@ def find_log(player_id, log_id):
     return None
 
 
-def create_token(device):
+def player_for_facebook(fbid):
+    """The player bound to a Facebook id, created on first sight.
+
+    The client hands us its Facebook access token at handshake time; the id is
+    what stays stable, so it is the account key here.
+    """
+    fbid = str(fbid or "").strip()
+    if not fbid:
+        return None
+    c = _conn()
+    row = c.execute("SELECT player_id FROM fb_accounts WHERE fbid=?", (fbid,)).fetchone()
+    if row and row["player_id"]:
+        return get_or_create_player(int(row["player_id"]))
+    player = get_or_create_player(new_player_id(), "FB Player")
+    c.execute("INSERT INTO fb_accounts (fbid, player_id, created_at) VALUES (?,?,?)",
+              (fbid, player["id"], int(time.time())))
+    c.commit()
+    return player
+
+
+def player_for_token_or_fb(token, fbid):
+    """Prefer the Facebook identity, fall back to the token's own guest player."""
+    player = player_for_facebook(fbid) if fbid else None
+    if player is not None:
+        return player
+    return token_player(token)
+
+
+def create_token(device, player_id=None):
     c = _conn()
     token = secrets.token_hex(16)
-    c.execute("INSERT INTO tokens (token, device, created_at) VALUES (?,?,?)",
-              (token, device or "", int(time.time())))
+    c.execute("INSERT INTO tokens (token, device, player_id, created_at) VALUES (?,?,?,?)",
+              (token, device or "", player_id, int(time.time())))
     c.commit()
     return token
 
@@ -752,7 +800,7 @@ def token_player(token):
         return None
     if row["player_id"]:
         return get_or_create_player(int(row["player_id"]))
-    player = get_or_create_player(int(time.time()) % 1000000 + 1, "Guest")
+    player = get_or_create_player(new_player_id(), "Guest")
     c.execute("UPDATE tokens SET player_id=? WHERE token=?", (player["id"], token))
     c.commit()
     return player
