@@ -1,0 +1,199 @@
+"""Payload builders.
+
+Every shape here is copied from the client's own offline simulation
+(offAuth / offUserStatus / offStatus in MobileConnectionService.as) so that what
+the real server sends is exactly what the client already knows how to read.
+"""
+
+from . import eventitems, quests
+from .beasts import beast_view
+from .world import now_ms
+
+
+def avatar(name: str) -> str:
+    # offAvatar() returns "0:" + name
+    return "0:" + (name or "Player")
+
+
+def auth(player: dict, server_time_ms: int | None = None) -> dict:
+    return {
+        "success": True,
+        "resultCode": 0,
+        "serverSpeed": 1,
+        "serverTime": server_time_ms if server_time_ms is not None else now_ms(),
+        "plyr": [int(player["id"]), None, avatar(player.get("name"))],
+        "friendInfos": [],
+        "abTestPairs": [],
+        "maintenanceTime": 0,
+        "maintenanceType": None,
+        "aname": None,
+        "asig": None,
+    }
+
+
+def user_status(player: dict, city: dict) -> dict:
+    status = {
+        "tutorial": '{"enabled":false}',
+        "serverSpeed": 1,
+        "numberOfGolds": int(city.get("gold", 0)),
+        "reconPoints": int(city.get("recon_points", 0)),
+        "experiencePoints": int(city.get("experience", 0)),
+        "eventPoints": 0,
+        "battlePoints": int(city.get("battle_points", 0)),
+        "remainingDurationToNextNPCAttack": 0,
+        "npcattackDelayed": False,
+        "mandatoryTutorialCompleted": True,
+        "receivedAttackOffline": False,
+        "friendWatchPosts": [],
+        "helpCounts": [],
+        "helpedBuildings": [],
+        "partAmounts": _parts_payload(city),
+        "unlockedRaceItems": [],
+        "tillNextSpin": 0,
+        "unlockedTavernCards": _tavern_cards(city),
+        "unlockedExtraBeastIds": [],
+        "resourceGifts": [],
+        "visibleQuests": quests.payload(city),
+        "claimedQuests": list(city.get("claimed_quests") or []),
+        "itemInventory": {
+            "stockPileBoostCount": int(city.get("stockpile_boost_count", 0)),
+            "effects": [],
+            "cooldownDurations": [],
+        },
+        "subscribedActions": [],
+        "viralActions": [],
+        "lastLogoutTime": now_ms(),
+        "lastCatapultFiredTimes": [],
+        "alliance": None,
+        "unitGifts": [],
+        "decorationGifts": [],
+        "paidSpinCount": 0,
+        "freeSpinCount": 0,
+    }
+    return {"status": status, "raceStatus": None}
+
+
+def status(player: dict, city: dict) -> dict:
+    """The city payload pushed as statusNotification (offStatus)."""
+    buildings = []
+    for b in city.get("buildings", []):
+        buildings.append({
+            "l": int(b.get("l", 1)),
+            "i": int(b["i"]),
+            "y": int(b.get("y", 0)),
+            "h": int(round(float(b.get("h", 0)))),
+            "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
+            "f": int(b.get("f", 0)),
+            "c": bool(b.get("c", False)),
+        })
+    for d in city.get("decorations", []) or []:
+        buildings.append({
+            "t": "de",
+            "i": int(d["i"]),
+            "y": int(d.get("y", 0)),
+            "st": d.get("st"),
+            "p": {"x": int(d.get("x", 0)), "y": int(d.get("py", 0))},
+        })
+
+    res = city.get("resources", {})
+    city_status = {
+        "ownerLevel": int(city.get("owner_level", 1)),
+        "ownerBattlePoints": int(city.get("battle_points", 0)),
+        "alliance": None,
+        "numberOfWorkers": int(city.get("number_of_workers", 1)),
+        "dimensions": {
+            "numberOfRows": int(city.get("grid", {}).get("rows", 200)),
+            "numberOfColumns": int(city.get("grid", {}).get("cols", 200)),
+        },
+        "constructionJobs": _job_list(city),
+        "interruptedConstructionJobs": [],
+        "repairBuildingJobs": [],
+        "totalResourceCapacity": eventitems.total_capacity(city),
+        "buildings": buildings,
+        "stocksByInstanceId": _stocks_by_instance(city),
+        "unitAmounts": _unit_amounts(city),
+        "allianceUnitAmounts": {},
+        "deployedUnits": {},
+        "friendWatchPostDeployedUnits": [],
+        "resourceAmounts": [0, int(res.get("1", 0)), int(res.get("2", 0)),
+                            int(res.get("3", 0)), int(res.get("4", 0))],
+        "unitLevels": dict(city.get("unit_levels") or {}),
+        "recruitedUnits": list(city.get("recruited_units") or []),
+        "activeRecruitmentJob": city.get("recruitment_job"),
+        "activeTrainJobs": _train_jobs(city),
+        "hiringInfo": _hiring_info(city),
+        "beastView": beast_view(city),
+        "beastLevelBonusTuples": [],
+        "maxCityPlanSlots": int(city.get("max_city_plan_slots", 3)),
+        "cityPlans": _plan_list(city),
+        "workerStaff": [],
+        "goldCapacityRemainingTime": 0,
+        "viralActions": [],
+    }
+    return {"cityStatus": city_status, "combatItems": []}
+
+
+# -- helpers mirroring the offline layer's small renderers -------------------
+
+def _unit_amounts(city):
+    out = {}
+    for k, v in (city.get("units") or {}).items():
+        n = int(v)
+        if n > 0:
+            out[k] = n
+    return out
+
+
+def _stocks_by_instance(city):
+    out = {}
+    for k, v in (city.get("stocks") or {}).items():
+        a = int(float((v or {}).get("a", 0)))
+        if a > 0:
+            out[k] = v
+    return out
+
+
+def _job_list(city):
+    out = []
+    ts = now_ms()
+    for j in city.get("construction_jobs") or []:
+        out.append({
+            "instanceId": int(j["instanceId"]),
+            "targetLevel": int(j.get("targetLevel", 1)),
+            "durationRemaining": max(0, int(j.get("finish_at_ms", ts) - ts)),
+            "type": int(j.get("type", 0)),
+        })
+    return out
+
+
+def _train_jobs(city):
+    return list(city.get("train_jobs") or [])
+
+
+def _hiring_info(city):
+    return []
+
+
+def _plan_list(city):
+    return []
+
+
+def _parts_payload(city):
+    return {str(k): int(v) for k, v in (city.get("parts") or {}).items() if int(v) > 0}
+
+
+def _tavern_cards(city):
+    cards = city.get("tavern_cards") or []
+    return [i for i, on in enumerate(cards) if on]
+
+
+def ok(**extra):
+    out = {"resultCode": 0, "resultMessage": ""}
+    out.update(extra)
+    return out
+
+
+def refuse(message="", **extra):
+    out = {"resultCode": 0, "resultMessage": message, "_r": 1}
+    out.update(extra)
+    return out

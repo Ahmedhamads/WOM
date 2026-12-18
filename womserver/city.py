@@ -1,0 +1,280 @@
+"""City rules: build, upgrade, move, cancel, recycle, and job completion.
+
+Ports the logic the client's offline layer applies locally (offConstruct,
+offUpgrade, offMove, offCancel, offRecycle), but against the shared server-side
+city and the real balance data from the client's domain file.
+"""
+
+from . import domain, eventitems
+from .world import bump, bump_produced, find_building, now_ms
+
+RES_KEYS = ("1", "2", "3", "4")
+
+
+def _rect(b):
+    size = domain.size_for(int(b.get("y", 0)))
+    x, y = int(b.get("x", 0)), int(b.get("py", 0))
+    return (x, y, x + size, y + size)
+
+
+def _overlaps(city, x, y, size, ignore_instance=None):
+    nx0, ny0, nx1, ny1 = x, y, x + size, y + size
+    for b in city.get("buildings", []):
+        if ignore_instance is not None and int(b["i"]) == int(ignore_instance):
+            continue
+        x0, y0, x1, y1 = _rect(b)
+        if nx0 < x1 and x0 < nx1 and ny0 < y1 and y0 < ny1:
+            return True
+    return False
+
+
+def _in_bounds(city, x, y, size):
+    rows = int(city.get("grid", {}).get("rows", 200))
+    cols = int(city.get("grid", {}).get("cols", 200))
+    half_r, half_c = rows // 2, cols // 2
+    return (-half_c <= x and x + size <= half_c and -half_r <= y and y + size <= half_r)
+
+
+def can_pay(city, cost):
+    res = city.get("resources", {})
+    return all(int(cost.get(k, 0)) <= int(res.get(k, 0)) for k in RES_KEYS)
+
+
+def pay(city, cost):
+    if not can_pay(city, cost):
+        return False
+    res = city["resources"]
+    for k in RES_KEYS:
+        need = int(cost.get(k, 0))
+        if need > 0:
+            res[k] = int(res[k]) - need
+    return True
+
+
+def refund(city, cost, factor=1.0):
+    res = city["resources"]
+    for k in RES_KEYS:
+        back = int(int(cost.get(k, 0)) * factor)
+        if back > 0:
+            res[k] = int(res.get(k, 0)) + back
+
+
+def construct(city, type_id, x, y):
+    """Returns (result_code, message). 0 means the job was scheduled."""
+    if domain.building(type_id) is None:
+        return 1, "This building is not available"
+    size = domain.size_for(type_id)
+    if not _in_bounds(city, x, y, size):
+        return 1, "That spot is outside the city"
+    if _overlaps(city, x, y, size):
+        return 1, "That spot is already taken"
+    mx = domain.max_instances(type_id)
+    if mx > 0:
+        have = sum(1 for b in city["buildings"] if int(b.get("y", 0)) == int(type_id))
+        if have >= mx:
+            return 1, "This building is already built"
+    cost = domain.cost_for(type_id, 1)
+    if not pay(city, cost):
+        return 13, "Not enough resources"
+    inst = int(city["next_instance_id"])
+    city["next_instance_id"] = inst + 1
+    city["buildings"].append({
+        "i": inst, "y": int(type_id), "l": 0, "x": int(x), "py": int(y),
+        "h": domain.health_for(type_id, 1), "f": 0, "c": False,
+    })
+    city["construction_jobs"].append({
+        "instanceId": inst, "targetLevel": 1, "type": 0,
+        "finish_at_ms": now_ms() + _duration_ms(cost["duration_s"], city),
+    })
+    return 0, ""
+
+
+def upgrade(city, instance_id):
+    b = find_building(city, instance_id)
+    if b is None:
+        return 1, "Unknown building"
+    target = int(b.get("l", 1)) + 1
+    if target > domain.max_level(int(b.get("y", 0))):
+        return 1, "This building is already at its highest level"
+    for j in city.get("construction_jobs", []):
+        if int(j["instanceId"]) == int(instance_id):
+            return 1, "This building is already being worked on"
+    cost = domain.cost_for(int(b.get("y", 0)), target)
+    if not pay(city, cost):
+        return 13, "Not enough resources"
+    city["construction_jobs"].append({
+        "instanceId": int(instance_id), "targetLevel": target, "type": 1,
+        "finish_at_ms": now_ms() + _duration_ms(cost["duration_s"], city),
+    })
+    return 0, ""
+
+
+def move(city, instance_id, x, y):
+    b = find_building(city, instance_id)
+    if b is None:
+        return 1, "Unknown building"
+    size = domain.size_for(int(b.get("y", 0)))
+    if not _in_bounds(city, x, y, size):
+        return 1, "That spot is outside the city"
+    if _overlaps(city, x, y, size, ignore_instance=instance_id):
+        return 1, "That spot is already taken"
+    b["x"], b["py"] = int(x), int(y)
+    return 0, ""
+
+
+def cancel(city, instance_id):
+    for j in list(city.get("construction_jobs", [])):
+        if int(j["instanceId"]) == int(instance_id):
+            b = find_building(city, instance_id)
+            city["construction_jobs"].remove(j)
+            if b is not None and int(j.get("type", 0)) == 0:
+                refund(city, domain.cost_for(int(b.get("y", 0)), 1))
+                city["buildings"].remove(b)
+            else:
+                if b is not None:
+                    refund(city, domain.cost_for(int(b.get("y", 0)), int(j["targetLevel"])))
+            return 0, ""
+    return 1, "Nothing is being built there"
+
+
+def recycle(city, instance_id):
+    b = find_building(city, instance_id)
+    if b is None:
+        return 1, "Unknown building"
+    refund(city, domain.cost_for(int(b.get("y", 0)), max(1, int(b.get("l", 1)))), 0.5)
+    city["buildings"].remove(b)
+    return 0, ""
+
+
+def _duration_ms(duration_s, city):
+    """A job's length after event-item speed bonuses."""
+    return int(round(int(duration_s) * 1000 * eventitems.build_speed(city)))
+
+
+def produce(city, ts=None):
+    """Accrue resource production for the time since the last tick."""
+    ts = ts if ts is not None else now_ms()
+    last = int(city.get("prod_ms") or ts)
+    elapsed_ms = ts - last
+    city["prod_ms"] = ts
+    if elapsed_ms <= 0:
+        return {}
+    hours = elapsed_ms / 3_600_000.0
+    gained = {}
+    cap = eventitems.total_capacity(city)
+    multiplier = eventitems.production_multiplier(city)
+    res = city.setdefault("resources", {})
+    for b in city.get("buildings", []):
+        if not b.get("c"):
+            continue
+        rid, rate = domain.production_rate(int(b.get("y", 0)), int(b.get("l", 0)))
+        if rid is None or rate <= 0:
+            continue
+        key = str(rid)
+        cur = int(res.get(key, 0))
+        add = rate * hours * multiplier
+        # never take resources away: stock above the cap simply stops growing
+        new = max(cur, min(cap, cur + add))
+        grown = new - cur
+        gained[key] = gained.get(key, 0) + grown
+        res[key] = int(new)
+        if grown >= 1:
+            bump_produced(city, rid, int(grown))
+    _accrue_gold(city, hours)
+    return {k: int(v) for k, v in gained.items() if v >= 1}
+
+
+def _accrue_gold(city, hours):
+    """Gold an event item pays out per hour, in whole pieces."""
+    rate = eventitems.gold_per_hour(city)
+    if rate <= 0:
+        return 0
+    frac = float(city.get("gold_frac", 0) or 0) + rate * hours
+    whole = int(frac)
+    city["gold_frac"] = frac - whole
+    if whole > 0:
+        city["gold"] = int(city.get("gold", 0)) + whole
+    return whole
+
+
+def start_unit_job(city, kind, instance_id, unit_id, amount=1):
+    """Queue training/recruitment. Returns (code, message, queued_count)."""
+    u = domain.unit(unit_id)
+    if u is None:
+        return 1, "Unknown unit", 0
+    training = kind == "trainUnit"
+    level = int((city.get("unit_levels") or {}).get(str(unit_id), 1))
+    cost = domain.unit_cost(unit_id, level, training=training)
+    dur_s = domain.unit_duration(unit_id, level, training=training)
+    queued = 0
+    for _ in range(max(1, int(amount))):
+        if cost is not None:
+            rid, need = cost
+            if need > 0:
+                res = city.setdefault("resources", {})
+                key = str(rid)
+                if int(res.get(key, 0)) < need:
+                    if queued == 0:
+                        return 13, "Not enough resources", 0
+                    break
+                res[key] = int(res.get(key, 0)) - need
+        start = now_ms()
+        for j in city.setdefault("train_jobs", []):
+            if int(j.get("instanceId", 0)) == int(instance_id) and int(j.get("finish_at_ms", 0)) > start:
+                start = int(j["finish_at_ms"])
+        length = int(round(dur_s * 1000 * eventitems.train_speed(city)))
+        city["train_jobs"].append({
+            "unitTypeId": int(unit_id), "instanceId": int(instance_id), "kind": kind,
+            "level": level, "start_at_ms": start, "finish_at_ms": start + length,
+        })
+        queued += 1
+    return 0, "", queued
+
+
+def complete_unit_jobs(city):
+    """Finish training/recruitment jobs whose timer has run out."""
+    ts = now_ms()
+    done = []
+    for j in list(city.get("train_jobs", [])):
+        if int(j.get("finish_at_ms", 0)) > ts:
+            continue
+        uid = str(int(j["unitTypeId"]))
+        if j.get("kind") == "trainUnit":
+            levels = city.setdefault("unit_levels", {})
+            levels[uid] = int(j.get("level", 1)) + 1
+        else:
+            units = city.setdefault("units", {})
+            units[uid] = int(units.get(uid, 0)) + 1
+            bump(city, "units_hired", 1)
+        city["train_jobs"].remove(j)
+        done.append(j)
+    return done
+
+
+def cancel_unit_job(city, instance_id=None, unit_id=None):
+    for j in list(city.get("train_jobs", [])):
+        if instance_id is not None and int(j.get("instanceId", 0)) != int(instance_id):
+            continue
+        if unit_id is not None and int(j.get("unitTypeId", 0)) != int(unit_id):
+            continue
+        city["train_jobs"].remove(j)
+        return 0, ""
+    return 1, "Nothing is being trained there"
+
+
+def complete_jobs(city):
+    """Finish any construction/upgrade whose timer has run out."""
+    ts = now_ms()
+    done = []
+    for j in list(city.get("construction_jobs", [])):
+        if int(j.get("finish_at_ms", 0)) > ts:
+            continue
+        b = find_building(city, int(j["instanceId"]))
+        if b is not None:
+            b["l"] = int(j["targetLevel"])
+            b["c"] = True
+            b["h"] = domain.health_for(int(b.get("y", 0)), b["l"])
+            bump(city, "buildings_built" if int(j.get("type", 0)) == 0 else "upgrades_done", 1)
+        city["construction_jobs"].remove(j)
+        done.append(j)
+    return done

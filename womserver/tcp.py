@@ -1,0 +1,116 @@
+"""The game server: raw TCP, null-terminated ciphered JSON frames."""
+
+import asyncio
+import json
+import logging
+
+from . import anticheat, db
+from .cipher import server_cipher
+from .framing import FrameDecoder, KEEPALIVE_IN, KEEPALIVE_OUT, encode_frame
+from .handlers import dispatch
+from .world import tick
+
+from .registry import ONLINE
+
+log = logging.getLogger("wom.tcp")
+
+
+class Session:
+    def __init__(self, writer):
+        self.writer = writer
+        self.cipher = server_cipher()
+        self.decoder = FrameDecoder(self.cipher)
+        self.player_id = None
+        self.player = None
+        self.city = None
+        self.pending_attack = None
+        # captcha state, driven by womserver/anticheat.py
+        self.risk = anticheat.Risk()
+        self.captcha = None
+        self.captcha_required = False
+        self.captcha_failures = 0
+
+    def attach(self, player_id):
+        self.player_id = int(player_id)
+        self.player = db.get_or_create_player(self.player_id)
+        self.city = tick(db.load_city(self.player_id))
+        db.touch(self.player_id)
+        ONLINE[self.player_id] = self
+        log.info("player %s attached (%s)", self.player_id, self.player.get("name"))
+
+    def save(self):
+        if self.player_id is not None and self.city is not None:
+            db.save_city(self.player_id, self.city)
+
+    def send(self, msg_type, msg_id, content):
+        payload = json.dumps({"t": msg_type, "m": msg_id, "c": content}, separators=(",", ":"))
+        self.writer.write(encode_frame(self.cipher, payload))
+
+    def send_keepalive(self):
+        self.writer.write(encode_frame(self.cipher, KEEPALIVE_IN))
+
+    def force_close(self):
+        """Drop the connection: the client's own popup tells the player to reload."""
+        try:
+            self.writer.close()
+        except Exception:
+            pass
+
+
+class GameServer:
+    def __init__(self, host="0.0.0.0", port=21872):
+        self.host = host
+        self.port = port
+        self._server = None
+
+    async def start(self):
+        self._server = await asyncio.start_server(self._client, self.host, self.port)
+        log.info("game server listening on %s:%s", self.host, self.port)
+        return self._server
+
+    async def serve_forever(self):
+        await self.start()
+        async with self._server:
+            await self._server.serve_forever()
+
+    async def _client(self, reader, writer):
+        peer = writer.get_extra_info("peername")
+        sess = Session(writer)
+        log.info("connection from %s", peer)
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
+                for text in sess.decoder.feed(data):
+                    if text == KEEPALIVE_OUT:
+                        sess.send_keepalive()
+                        continue
+                    try:
+                        msg = json.loads(text)
+                    except ValueError:
+                        log.warning("bad json from %s: %r", peer, text[:120])
+                        continue
+                    msg_type = msg.get("t")
+                    msg_id = msg.get("m", 1)
+                    content = msg.get("c")
+                    if msg_type is None:
+                        continue
+                    if sess.player_id is None and msg_type not in ("authenticate", "chatAuthenticate"):
+                        log.warning("unauthenticated %r from %s", msg_type, peer)
+                        continue
+                    log.info("REQ t=%s player=%s", msg_type, sess.player_id)
+                    for out_type, out_content in dispatch(sess, msg_type, content):
+                        sess.send(out_type, msg_id, out_content)
+                    sess.save()
+                await writer.drain()
+        except (ConnectionResetError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            if sess.player_id is not None and ONLINE.get(sess.player_id) is sess:
+                del ONLINE[sess.player_id]
+            log.info("connection closed %s", peer)
+            try:
+                writer.close()
+            except Exception:
+                pass

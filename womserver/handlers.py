@@ -1,0 +1,662 @@
+"""Message handlers: one function per client message type.
+
+Client sends {"t": type, "m": id, "c": content}; the server answers
+{"t": "<type>Response", "m": id, "c": {...}} and may push extra notifications
+(statusNotification is how the city is delivered, exactly as the offline layer
+inside the client does it).
+
+Only the boot path is implemented so far; anything else is logged and refused so
+it shows up loudly instead of corrupting client state.
+"""
+
+import logging
+
+from . import anticheat, eventitems
+from . import city as cityrules
+from . import combat, db, render
+from .registry import ONLINE
+from .world import tick
+
+log = logging.getLogger("wom.handlers")
+
+HANDLERS = {}
+
+
+def handler(name):
+    def deco(fn):
+        HANDLERS[name] = fn
+        return fn
+    return deco
+
+
+@handler("authenticate")
+def authenticate(sess, content):
+    gameid = None
+    if isinstance(content, dict):
+        for key in ("gameid", "gid", "user", "plyr", "playerId", "id"):
+            if content.get(key) is not None:
+                try:
+                    gameid = int(content[key])
+                    break
+                except (TypeError, ValueError):
+                    continue
+    if gameid is None:
+        gameid = 1
+    sess.attach(gameid)
+    return [("authResponse", render.auth(sess.player))]
+
+
+@handler("chatAuthenticate")
+def chat_authenticate(sess, content):
+    return [("chatAuthenticateResponse", {
+        "resultCode": 0,
+        "success": True,
+        "filteredWords": {"lang": "en", "wholeWords": [], "insideWords": []},
+    })]
+
+
+@handler("userStatus")
+def user_status(sess, content):
+    return [("userStatusResponse", render.user_status(sess.player, sess.city))]
+
+
+@handler("status")
+def status(sess, content):
+    return [("statusNotification", render.status(sess.player, sess.city))]
+
+
+def _after_change(sess):
+    """Successful city mutations push a fresh statusNotification, exactly like
+    the offline layer's offReply does."""
+    return [("statusNotification", render.status(sess.player, sess.city))]
+
+
+@handler("constructBuilding")
+def construct_building(sess, content):
+    content = content or {}
+    pos = content.get("position") or {}
+    code, msg = cityrules.construct(sess.city, int(content.get("buildingTypeId", 0)),
+                                    int(pos.get("x", 0)), int(pos.get("y", 0)))
+    if code:
+        return [("constructBuildingResponse", render.refuse(msg, **{
+            "buildingTypeId": int(content.get("buildingTypeId", 0)),
+            "position": {"x": int(pos.get("x", 0)), "y": int(pos.get("y", 0))}}))]
+    return [("constructBuildingResponse", render.ok())] + _after_change(sess)
+
+
+@handler("upgradeBuilding")
+def upgrade_building(sess, content):
+    content = content or {}
+    inst = int(content.get("instanceId", 0))
+    code, msg = cityrules.upgrade(sess.city, inst)
+    if code:
+        return [("upgradeBuildingResponse", render.refuse(msg))]
+    b = cityrules.find_building(sess.city, inst) or {}
+    job = next((j for j in sess.city["construction_jobs"] if int(j["instanceId"]) == inst), None)
+    out = [("upgradeBuildingResponse", render.ok())]
+    if job:
+        out.append(("buildingLevelUpgradeJobScheduledEventNotification", {
+            "instanceId": inst,
+            "targetLevel": int(job["targetLevel"]),
+            "durationRemaining": max(0, int(job["finish_at_ms"]) - __import__("womserver.world", fromlist=["now_ms"]).now_ms()),
+            "type": 1,
+        }))
+    return out + _after_change(sess)
+
+
+@handler("moveBuilding")
+def move_building(sess, content):
+    content = content or {}
+    inst = int(content.get("instanceId", 0))
+    pos = content.get("targetPosition") or {}
+    code, msg = cityrules.move(sess.city, inst, int(pos.get("x", 0)), int(pos.get("y", 0)))
+    if code:
+        return [("moveBuildingResponse", render.refuse(msg))]
+    return [("moveBuildingResponse", render.ok())] + _after_change(sess)
+
+
+@handler("cancelConstruction")
+def cancel_construction(sess, content):
+    content = content or {}
+    code, msg = cityrules.cancel(sess.city, int(content.get("instanceId", 0)))
+    if code:
+        return [("cancelConstructionResponse", render.refuse(msg))]
+    return [("cancelConstructionResponse", render.ok())] + _after_change(sess)
+
+
+@handler("recycleBuilding")
+def recycle_building(sess, content):
+    content = content or {}
+    code, msg = cityrules.recycle(sess.city, int(content.get("instanceId", 0)))
+    if code:
+        return [("recycleBuildingResponse", render.refuse(msg))]
+    return [("recycleBuildingResponse", render.ok())] + _after_change(sess)
+
+
+def _unit_job(sess, kind, content):
+    content = content or {}
+    inst = int(content.get("instanceId", 0))
+    first = int(content.get("unitTypeId", 0) or 0)
+    pairs = []
+    if first > 0:
+        pairs.append((first, 1))
+    else:
+        for one in content.get("unitAmounts") or []:
+            if not one:
+                continue
+            uid = int(one.get("id", 0) or 0)
+            amt = max(1, int(one.get("amount", 1) or 1))
+            if uid > 0:
+                pairs.append((uid, amt))
+    if not pairs:
+        return [("%sResponse" % kind, render.refuse("Unknown unit"))]
+
+    resp = "%sResponse" % kind
+    out = []
+    for uid, amt in pairs:
+        code, msg, queued = cityrules.start_unit_job(sess.city, kind, inst, uid, amt)
+        if code and queued == 0:
+            out.append((resp, render.refuse(msg)))
+            return out
+        level = int((sess.city.get("unit_levels") or {}).get(str(uid), 1))
+        remaining = cityrules.domain.unit_duration(uid, level, training=(kind == "trainUnit")) * 1000
+        if kind == "trainUnit":
+            out.append(("trainUnitJobScheduledEventNotification", {"activeJob": {
+                "unitTypeId": uid, "remainingDuration": remaining,
+                "trainingBuildingInstanceId": inst}}))
+        elif kind == "recruitUnit":
+            out.append(("recruitUnitJobScheduledEventNotification", {"activeJob": {
+                "unitTypeId": uid, "remainingDuration": remaining}}))
+    return [(resp, render.ok())] + out
+
+
+@handler("trainUnit")
+def train_unit(sess, content):
+    return _unit_job(sess, "trainUnit", content) + _after_change(sess)
+
+
+@handler("recruitUnit")
+def recruit_unit(sess, content):
+    return _unit_job(sess, "recruitUnit", content) + _after_change(sess)
+
+
+@handler("hireUnit")
+def hire_unit(sess, content):
+    return _unit_job(sess, "hireUnit", content) + _after_change(sess)
+
+
+@handler("hireWorker")
+def hire_worker(sess, content):
+    city = sess.city
+    from . import domain as _dom
+    w = _dom.load().get("worker") or {}
+    costs = w.get("base_cost_per_instance") or []
+    n = int(city.get("number_of_workers", 1))
+    mx = int(w.get("max_instance", 5))
+    if n >= mx:
+        return [("hireWorkerResponse", render.refuse("No more workers can be hired"))]
+    cost = int(costs[n]) if len(costs) > n else 0
+    if cost > 0 and int(city.get("gold", 0)) < cost:
+        return [("hireWorkerResponse", render.refuse("Not enough gold"))]
+    city["gold"] = int(city.get("gold", 0)) - cost
+    city["number_of_workers"] = n + 1
+    return [("hireWorkerResponse", render.ok()),
+            ("numberOfWorkersChangedEventNotification", {"numberOfWorkers": n + 1})] + _after_change(sess)
+
+
+@handler("finishAllHires")
+def finish_all_hires(sess, content):
+    # every queued unit is paid for already; finish them now
+    for j in sess.city.get("train_jobs", []):
+        j["finish_at_ms"] = 0
+    cityrules.complete_unit_jobs(sess.city)
+    return [("finishAllHiresResponse", render.ok())] + _after_change(sess)
+
+
+@handler("cancelUnitTraining")
+def cancel_unit_training(sess, content):
+    content = content or {}
+    code, msg = cityrules.cancel_unit_job(sess.city, instance_id=int(content.get("instanceId", 0) or 0))
+    if code:
+        return [("cancelUnitTrainingResponse", render.refuse(msg))]
+    return [("cancelUnitTrainingResponse", render.ok())] + _after_change(sess)
+
+
+@handler("cancelRecruitment")
+def cancel_recruitment(sess, content):
+    content = content or {}
+    code, msg = cityrules.cancel_unit_job(sess.city, unit_id=int(content.get("unitTypeId", 0) or 0) or None)
+    if code:
+        return [("cancelRecruitmentResponse", render.refuse(msg))]
+    return [("cancelRecruitmentResponse", render.ok())] + _after_change(sess)
+
+
+@handler("getHiringStatus")
+def get_hiring_status(sess, content):
+    jobs = []
+    for j in sess.city.get("train_jobs", []):
+        left = max(0, int(j.get("finish_at_ms", 0)) - cityrules.now_ms())
+        jobs.append({"unitTypeId": int(j["unitTypeId"]), "remainingDuration": left,
+                     "trainingBuildingInstanceId": int(j.get("instanceId", 0))})
+    return [("getHiringStatusResponse", render.ok(jobs=jobs))]
+
+
+@handler("startAttack")
+def start_attack(sess, content):
+    content = content or {}
+    try:
+        defender_uid = int(content.get("defenderGameUid", 0) or 0)
+    except (TypeError, ValueError):
+        defender_uid = 0
+    if defender_uid <= 0 or defender_uid == sess.player_id:
+        return [("startAttackResponse", {"resultCode": 30, "resultMessage": "No eligible target"})]
+    defender = db.get_or_create_player(defender_uid)
+    defender_city = db.load_city(defender_uid)
+    payload = combat.start_attack(sess.player, sess.city, defender_uid, defender_city,
+                                  defender.get("name"), quick=False)
+    sess.pending_attack = {
+        "defender_uid": defender_uid,
+        "guid": payload["guid"],
+        "start_ms": payload["guid"],
+        "defender_level": int(defender_city.get("owner_level", 1)),
+    }
+    return [("startAttackResponse", payload)]
+
+
+@handler("quickAttack")
+def quick_attack(sess, content):
+    # find anyone else to hit
+    others = [int(p) for p in db.all_player_ids() if int(p) != int(sess.player_id)]
+    if not others:
+        return [("startAttackResponse", {"resultCode": 30, "resultMessage": "No eligible target"})]
+    import random
+    return start_attack(sess, {"defenderGameUid": random.choice(others)})
+
+
+@handler("endAttack")
+def end_attack(sess, content):
+    pend = sess.pending_attack
+    if not pend:
+        return [("endAttackResponse", render.refuse("No attack in progress")),
+                ("statusNotification", render.status(sess.player, sess.city))]
+    defender_id = int(pend["defender_uid"])
+    defender = db.get_or_create_player(defender_id)
+    defender_city = db.load_city(defender_id)
+    info = (content or {}).get("info") or {}
+    report, star = combat.resolve(sess.city, defender_city, info,
+                                  sess.city.get("owner_level", 1),
+                                  defender_city.get("owner_level", 1))
+    db.save_city(defender_id, defender_city)
+    sess.save()
+
+    entry = combat.log_entry(0, sess.player_id, sess.player.get("name"), defender_id,
+                             defender.get("name"), int(pend["start_ms"]),
+                             cityrules.now_ms() - int(pend["start_ms"]), star, report,
+                             sess.city.get("owner_level", 1),
+                             defender_city.get("owner_level", 1))
+    log_id = combat.save_log(sess.player_id, defender_id, entry)
+    if star:
+        alliance = db.alliance_of(sess.player_id)
+        if alliance:
+            db.add_tournament_points(alliance["id"], star * 20)
+
+    response = {
+        "resultCode": 0,
+        "resultMessage": "",
+        "defender": [defender_id, None, render.avatar(defender.get("name"))],
+        "attackerAttackLogId": log_id,
+        "attackStartTimeInMillis": int(pend["start_ms"]),
+        "attackDurationInMillis": cityrules.now_ms() - int(pend["start_ms"]),
+        "battlePoints": {"star": star, "battlePointDifference": 0},
+        "eventPoint": -1,
+        "lastCatapultFiredTimes": [],
+        "guid": int(pend["guid"]),
+        "battleReport": report,
+        "defenderAlliance": None,
+    }
+    sess.pending_attack = None
+
+    # tell the defender, if they happen to be online
+    other = ONLINE.get(defender_id)
+    if other is not None and other is not sess:
+        try:
+            other.send("statusNotification", 1, render.status(other.player, other.city))
+            other.send("getAttackLogsResponse", 1,
+                       {"resultCode": 0, "logs": db.get_attack_logs(defender_id, 20)})
+        except Exception:
+            pass
+
+    return [("endAttackResponse", response),
+            ("statusNotification", render.status(sess.player, sess.city))]
+
+
+@handler("getAttackLogs")
+def get_attack_logs(sess, content):
+    return [("getAttackLogsResponse", {"resultCode": 0,
+                                       "logs": db.get_attack_logs(sess.player_id, 20)})]
+
+
+@handler("getBattleReport")
+def get_battle_report(sess, content):
+    content = content or {}
+    log_id = int(content.get("logId", content.get("attackLogId", -1)) or -1)
+    entry = db.find_log(sess.player_id, log_id)
+    if not entry:
+        return [("getBattleReportResponse", render.refuse("Report not found"))]
+    return [("getBattleReportResponse", {"resultCode": 0,
+                                         "battleReport": entry.get("battleReport")})]
+
+
+@handler("readAttackLog")
+def read_attack_log(sess, content):
+    content = content or {}
+    log_id = int(content.get("logId", content.get("attackLogId", -1)) or -1)
+    entry = db.find_log(sess.player_id, log_id)
+    if entry:
+        entry["isRead"] = True
+    return [("readAttackLogResponse", render.ok())]
+
+
+def _map_position(player_id):
+    """Deterministic spot on the world map, so a player always sits in the same place."""
+    n = int(player_id)
+    ring = 1 + (n % 6)
+    angle = (n * 137) % 360
+    import math
+    r = 24 * ring
+    return {"x": int(round(r * math.cos(math.radians(angle)))),
+            "y": int(round(r * math.sin(math.radians(angle))))}
+
+
+@handler("getRankingPage")
+def get_ranking_page(sess, content):
+    rows = []
+    for pid in db.all_player_ids():
+        player = db.get_or_create_player(int(pid))
+        city = db.load_city(int(pid))
+        rows.append({
+            "id": int(pid),
+            "platformId": None,
+            "avatar": render.avatar(player.get("name")),
+            "level": int(city.get("owner_level", 1)),
+            "xp": int(city.get("experience", 0)),
+            "bp": int(city.get("battle_points", 0)),
+            "alliance": None,
+        })
+    rows.sort(key=lambda r: (-r["bp"], -r["xp"]))
+    ranking_infos = [{k: v for k, v in r.items() if k != "bp"} for r in rows]
+    return [("getRankingPageResponse", {
+        "resultCode": 0,
+        "resultMessage": "",
+        "sortCriterion": 0,
+        "rankingPage": {
+            "firstRankInPage": 1,
+            "pageOrder": 1,
+            "totalPageCount": 1,
+            "rank": int(next((i + 1 for i, r in enumerate(rows) if r["id"] == int(sess.player_id)), len(rows))),
+            "isLastPage": True,
+            "rankedEntityType": 0,
+            "rankedEntityName": "",
+            "rankingInfos": ranking_infos,
+        },
+    })]
+
+
+@handler("getMapInfo")
+def get_map_info(sess, content):
+    members = []
+    non_friends = []
+    for pid in db.all_player_ids():
+        if int(pid) == int(sess.player_id):
+            continue
+        other = db.get_or_create_player(int(pid))
+        city = db.load_city(int(pid))
+        pos = _map_position(int(pid))
+        non_friends.append(int(pid))
+        members.append({
+            "mmi": [int(pid), None, render.avatar(other.get("name"))],
+            "position": pos,
+            "level": int(city.get("owner_level", 1)),
+            "bp": int(city.get("battle_points", 0)),
+            "online": 1 if ONLINE.get(int(pid)) else 0,
+            "numberOfWins": 0,
+            "numberOfBattles": 0,
+            "playerRelation": 0,
+            "underProtection": False,
+            "mandatoryTutorialCompleted": True,
+            "completelyDestroyed": False,
+            "alliance": None,
+            "canRetaliate": False,
+        })
+    return [("getMapInfoResponse", {
+        "resultCode": 0,
+        "resultMessage": "",
+        "mapInfo": {
+            "friendsOnMap": [],
+            "nonFriendsOnMap": non_friends,
+            "allianceEnemies": [],
+            "revanchists": [],
+            "mapMemberInfos": members,
+            "raceMembers": [],
+        },
+    })]
+
+
+# Message types whose reference implementation in the client is just an
+# acknowledgement (offReply / offLog / offSimpleOk / offDead). They must still
+# answer, or the client waits forever on that request.
+ACK_ONLY = [
+    "fortifyBuilding", "hireStaff", "progressTutorialStep", "startSpyingCity",
+    "unlockEventItem", "updatePigeonPostSubscriptionsMessage", "updateTutorial",
+    "useUnitGift", "cancelActiveHiring", "catapultUsed", "chatAnomalyDetected",
+    "setMandatoryTutorialCompleted", "searchUserForAlliance", "allianceChat",
+    "clientRequest", "size", "basesize", "buildingspace", "addFpsDeltaTime",
+    "addWaypoint", "mobileApplicationStatusChanged", "updateNPCAttackChoice",
+]
+
+
+def _make_ack(name):
+    def ack(sess, content):
+        return [("%sResponse" % name, render.ok())]
+    return ack
+
+
+for _name in ACK_ONLY:
+    HANDLERS.setdefault(_name, _make_ack(_name))
+
+
+@handler("setAvatar")
+def set_avatar(sess, content):
+    content = content or {}
+    avatar_id = content.get("avatarId", content.get("id"))
+    if avatar_id is not None:
+        sess.city["avatar_id"] = int(avatar_id)
+    return [("setAvatarResponse", render.ok())]
+
+
+@handler("buyUnits")
+def buy_units(sess, content):
+    # gold-for-units shortcut; costs come from the unit's barracks gold cost
+    content = content or {}
+    unit_id = int(content.get("unitTypeId", 0) or 0)
+    amount = max(1, int(content.get("amount", 1) or 1))
+    u = cityrules.domain.unit(unit_id)
+    if u is None:
+        return [("buyUnitsResponse", render.refuse("Unknown unit"))]
+    gold_cost = int(u.get("barracks_gold_costs_per_level", [1])[0]) * amount
+    if int(sess.city.get("gold", 0)) < gold_cost:
+        return [("buyUnitsResponse", render.refuse("Not enough gold"))]
+    sess.city["gold"] = int(sess.city["gold"]) - gold_cost
+    units = sess.city.setdefault("units", {})
+    units[str(unit_id)] = int(units.get(str(unit_id), 0)) + amount
+    return [("buyUnitsResponse", render.ok())] + _after_change(sess)
+
+
+@handler("buyDecoration")
+def buy_decoration(sess, content):
+    content = content or {}
+    did = int(content.get("decorationTypeId", 0) or 0)
+    pos = content.get("position") or {}
+    defs = {int(d["id"]): d for d in cityrules.domain.load().get("decorations", [])}
+    d = defs.get(did)
+    if d is None:
+        return [("buyDecorationResponse", render.refuse("That decoration is not for sale"))]
+    price = int(d.get("buying_gold_price", 0) or 0)
+    if price and int(sess.city.get("gold", 0)) < price:
+        return [("buyDecorationResponse", render.refuse("Not enough gold"))]
+    sess.city["gold"] = int(sess.city.get("gold", 0)) - price
+    inst = int(sess.city["next_instance_id"])
+    sess.city["next_instance_id"] = inst + 1
+    sess.city.setdefault("decorations", []).append({
+        "i": inst, "y": did, "st": content.get("subType"),
+        "x": int(pos.get("x", 0)), "py": int(pos.get("y", 0)),
+    })
+    return [("buyDecorationResponse", render.ok())] + _after_change(sess)
+
+
+@handler("buyPart")
+def buy_part(sess, content):
+    content = content or {}
+    pid = int(content.get("partId", 0) or 0)
+    amt = int(content.get("amount", 0) or 0)
+    by_rp = content.get("byRP") is True
+    defs = {int(p["id"]): p for p in cityrules.domain.load().get("parts", [])}
+    d = defs.get(pid)
+    if d is None:
+        return [("buyPartResponse", render.refuse("Unknown part"))]
+    if amt <= 0:
+        return [("buyPartResponse", render.refuse("Nothing to buy"))]
+    unit = int(d.get("buying_rp_price" if by_rp else "buying_gold_price", 0) or 0)
+    if unit <= 0:
+        return [("buyPartResponse", render.refuse("That part cannot be bought that way"))]
+    price = unit * amt
+    field = "recon_points" if by_rp else "gold"
+    if int(sess.city.get(field, 0)) < price:
+        return [("buyPartResponse", render.refuse("Not enough %s" % ("recon points" if by_rp else "gold")))]
+    sess.city[field] = int(sess.city.get(field, 0)) - price
+    parts = sess.city.setdefault("parts", {})
+    parts[str(pid)] = int(parts.get(str(pid), 0)) + amt
+    return [("buyPartResponse", render.ok())] + _after_change(sess)
+
+
+@handler("sellPart")
+def sell_part(sess, content):
+    content = content or {}
+    pid = int(content.get("partId", 0) or 0)
+    amt = int(content.get("amount", 0) or 0)
+    parts = sess.city.setdefault("parts", {})
+    have = int(parts.get(str(pid), 0))
+    if amt <= 0 or have < amt:
+        return [("sellPartResponse", render.refuse("You do not have that many"))]
+    defs = {int(p["id"]): p for p in cityrules.domain.load().get("parts", [])}
+    d = defs.get(pid) or {}
+    rid = cityrules.domain.resource_id(d.get("selling_resource_type")) or 1
+    parts[str(pid)] = have - amt
+    res = sess.city.setdefault("resources", {})
+    res[str(rid)] = int(res.get(str(rid), 0)) + 10 * amt
+    return [("sellPartResponse", render.ok())] + _after_change(sess)
+
+
+@handler("getCityPlans")
+def get_city_plans(sess, content):
+    plans = sess.city.setdefault("city_plans", {})
+    return [("getCityPlansResponse", {
+        "resultCode": 0, "resultMessage": "",
+        "maxSlots": int(sess.city.get("max_city_plan_slots", 3)),
+        "plans": [plans[k] for k in sorted(plans)],
+    })]
+
+
+@handler("saveCityPlan")
+def save_city_plan(sess, content):
+    content = content or {}
+    slot = int(content.get("slot", 0) or 0)
+    name = str(content.get("name") or "")
+    plan = content.get("plan") or []
+    sess.city.setdefault("city_plans", {})[str(slot)] = {"slot": slot, "name": name, "plan": plan}
+    return [("saveCityPlanResponse", {"resultCode": 0, "resultMessage": "",
+                                      "slot": slot, "name": name,
+                                      "plan": {"slot": slot, "name": name, "plan": plan}})]
+
+
+@handler("loadCityPlan")
+def load_city_plan(sess, content):
+    slot = int((content or {}).get("slot", 0) or 0)
+    plan = sess.city.setdefault("city_plans", {}).get(str(slot)) or {"slot": slot, "name": "", "plan": []}
+    return [("loadCityPlanResponse", {"resultCode": 0, "resultMessage": "", "plan": plan})]
+
+
+@handler("setCityPlanSlots")
+def set_city_plan_slots(sess, content):
+    slots = int((content or {}).get("slots", 1) or 1)
+    if slots < 1:
+        return [("setCityPlanSlotsResponse", render.refuse("Invalid slot count"))]
+    sess.city["max_city_plan_slots"] = slots
+    return [("setCityPlanSlotsResponse", render.ok())] + _after_change(sess)
+
+
+def _is_refusal(content):
+    if not isinstance(content, dict):
+        return False
+    if content.get("_r"):
+        return True
+    if content.get("result") is False:
+        return True
+    code = content.get("resultCode")
+    return code not in (0, None)
+
+
+def _captcha_prefix(sess, msg_type):
+    """Score the message, issue a challenge when the session looks automated,
+    and hold back the actions that are worth abusing."""
+    risk = getattr(sess, "risk", None)
+    if risk is None:
+        risk = anticheat.Risk()
+        sess.risk = risk
+    risk.note_message()
+    if msg_type == "worldChat":
+        risk.note_chat()
+    out = []
+    if anticheat.pending(sess) is None and msg_type not in ("confirmCaptcha", "getNewCaptcha"):
+        reason = risk.reason(account_age_s=anticheat.account_age_s(sess.player))
+        if reason:
+            challenge = anticheat.issue(sess, reason)
+            log.info("captcha issued to player %s (%s)", sess.player_id, reason)
+            out.append(("captchaRequiredEventNotification", challenge))
+    return out
+
+
+def dispatch(sess, msg_type, content):
+    if sess.city is not None:
+        sess.city = tick(sess.city)
+        cityrules.produce(sess.city)
+        cityrules.complete_jobs(sess.city)
+        cityrules.complete_unit_jobs(sess.city)
+        eventitems.complete_jobs(sess.city)
+
+    prefix = _captcha_prefix(sess, msg_type)
+    if anticheat.blocks(sess, msg_type):
+        return prefix + [anticheat.gated_response(sess, msg_type)]
+
+    fn = HANDLERS.get(msg_type)
+    if fn is None:
+        log.warning("no handler for %r (player %s)", msg_type, sess.player_id)
+        return prefix + [("%sResponse" % msg_type, render.refuse("not implemented yet"))]
+    try:
+        outputs = fn(sess, content) or []
+    except Exception:
+        # A handler must never take the connection down with it.
+        log.exception("handler %r failed for player %s", msg_type, sess.player_id)
+        return prefix + [("%sResponse" % msg_type,
+                          render.refuse("Something went wrong on the server"))]
+    risk = getattr(sess, "risk", None)
+    if risk is not None and outputs and _is_refusal(outputs[0][1]):
+        risk.note_refusal()
+    return prefix + outputs
+
+
+# register the remaining message types
+from . import handlers2  # noqa: E402,F401
+from . import handlers3  # noqa: E402,F401
+from . import handlers4  # noqa: E402,F401
+from . import handlers5  # noqa: E402,F401

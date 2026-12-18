@@ -1,0 +1,68 @@
+{
+  "_comment": "Event rewards the Blacksmith prepares. The client ships no numbers for these (its own catalogue is only referenced from the Blacksmith, the Event Store and the combat event-item bar), so the effects below are server-defined and applied by the server. Ids are the server's own: the client's event-item ids are not recoverable from the binary, so an unknown id is refused instead of silently doing nothing.",
+  "items": [
+    {
+      "id": 1,
+      "name": "Golden Anvil",
+      "description": "Every producer works 15% faster while it is prepared.",
+      "effect": "production",
+      "value": 0.15,
+      "gold": 400,
+      "duration_s": 300
+    },
+    {
+      "id": 2,
+      "name": "Iron Convoy",
+      "description": "Adds 5,000 to the city's resource capacity.",
+      "effect": "capacity",
+      "value": 5000,
+      "gold": 350,
+      "duration_s": 240
+    },
+    {
+      "id": 3,
+      "name": "Master Blueprints",
+      "description": "Construction and upgrades take 20% less time.",
+      "effect": "build_speed",
+      "value": 0.2,
+      "gold": 600,
+      "duration_s": 420
+    },
+    {
+      "id": 4,
+      "name": "Drill Sergeant",
+      "description": "Recruitment and training take 25% less time.",
+      "effect": "train_speed",
+      "value": 0.25,
+      "gold": 600,
+      "duration_s": 420
+    },
+    {
+      "id": 5,
+      "name": "Spike Oil",
+      "description": "Buried Spikes and Fire Traps hit 25% harder.",
+      "effect": "trap_damage",
+      "value": 0.25,
+      "gold": 500,
+      "duration_s": 360
+    },
+    {
+      "id": 6,
+      "name": "Loot Cart",
+      "description": "Attacks carry 30% more loot home.",
+      "effect": "loot",
+      "value": 0.3,
+      "gold": 500,
+      "duration_s": 360
+    },
+    {
+      "id": 7,
+      "name": "Gold Charter",
+      "description": "Adds 50 gold an hour to the treasury.",
+      "effect": "gold",
+      "value": 50,
+      "gold": 800,
+      "duration_s": 600
+    }
+  ]
+}
