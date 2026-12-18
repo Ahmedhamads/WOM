@@ -49,3 +49,18 @@ which is a download this box does not have.
 
 Whoever picks this up: do step 3 in ffdec's GUI (two minutes), then steps 4 and 5.
 The server side is ready for it.
+
+## What a server build actually needs in the client
+
+1. `MobileConnectionService.offlineEnabled = false` (the switch above).
+2. `MobileExternalInterfaceEventCommand.END_POINT` -> `http://womdam.falix.app:55400/ab/`
+   (it is the base for both `language/get` and `handshake`, so one edit covers both).
+3. `MobileGuestNamingPopUp` / `MobileGuestNamingPopUpMediator`: the register URL is a
+   **separate** string constant, still `http://womel.falixsrv.me:21871/account/register`.
+   If the APK that was rebuilt only had `END_POINT` patched, the in-app register button
+   still posts to the old host. The server serves `/account/register`, so pointing that
+   constant at the same host makes registration work.
+4. Nothing else: the game socket address arrives in the `authenticate` reply as `ip`+`port`.
+
+The language document needs no client change; it comes from the server (see
+`docs/first-run.md`).

@@ -100,7 +100,17 @@ class GameServer:
                         log.warning("unauthenticated %r from %s", msg_type, peer)
                         continue
                     log.info("REQ t=%s player=%s", msg_type, sess.player_id)
-                    for out_type, out_content in dispatch(sess, msg_type, content):
+                    try:
+                        outs = dispatch(sess, msg_type, content)
+                    except Exception:
+                        # one bad handler must not drop the player's socket
+                        log.exception("handler %r failed for player %s", msg_type, sess.player_id)
+                        outs = [("%sResponse" % msg_type, {
+                            "resultCode": 1,
+                            "resultMessage": "Server error, try again",
+                            "_r": 1,
+                        })]
+                    for out_type, out_content in outs:
                         sess.send(out_type, msg_id, out_content)
                     sess.save()
                 await writer.drain()

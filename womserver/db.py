@@ -1,8 +1,25 @@
-"""SQLite persistence: accounts, players and their cities."""
+"""SQLite persistence: accounts, players and their cities.
+
+The database is created by the server itself on first start; there is nothing to
+create in a hosting panel. Where it lives is decided here, in this order:
+
+  DATABASE_URL   a managed database: mysql://user:pass@host:port/db
+                 or postgresql://user:pass@host:port/db  (Falix panel -> Databases)
+  WOM_DB_PATH    the SQLite file (default: <server folder>/data/wom.sqlite3)
+  WOM_DB         the old name for WOM_DB_PATH, still honoured
+
+The default sits inside the server folder, which is the part of the host that
+survives restarts and reinstalls on Falix; /tmp and the home folder do not.
+`init_db()` creates the schema, then runs a write/read self-test and fails loudly
+if the database cannot be used, so a broken path shows up at startup instead of
+in the middle of a player's login.
+"""
 
 import hashlib
 import json
+import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -10,30 +27,296 @@ import time
 
 from .world import ensure, new_city
 
-DB_PATH = os.environ.get("WOM_DB", os.path.join(os.path.dirname(__file__), "..", "data", "wom.sqlite3"))
+log = logging.getLogger("wom.db")
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
+DEFAULT_SQLITE = os.path.join(_ROOT, "data", "wom.sqlite3")
+
+# filled in by _resolve()
+BACKEND = "sqlite"
+TARGET = DEFAULT_SQLITE
+DISPLAY = DEFAULT_SQLITE
+DSN = None
+IntegrityError = sqlite3.IntegrityError
+
+STATUS = {"backend": None, "target": None, "selftest": None, "selftest_error": None,
+          "tables": 0, "players": 0, "size_bytes": None, "server_version": None}
 
 _local = threading.local()
 
 
-def _conn():
-    path = os.path.abspath(DB_PATH)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    c = getattr(_local, "conn", None)
-    if c is None:
+def _mask(dsn):
+    return re.sub(r"://([^:/@]+):[^@/]*@", r"://\1:***@", dsn or "")
+
+
+MYSQL_ENV = ("MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD")
+
+
+def _mysql_from_env():
+    """Build a DSN from the individual variables, if any of them is set."""
+    host = (os.environ.get("MYSQL_HOST") or "").strip()
+    name = (os.environ.get("MYSQL_DATABASE") or "").strip()
+    user = (os.environ.get("MYSQL_USER") or "").strip()
+    if not (host or name or user):
+        return None
+    port = (os.environ.get("MYSQL_PORT") or "3306").strip()
+    password = os.environ.get("MYSQL_PASSWORD") or ""
+    missing = [k for k, v in (("MYSQL_HOST", host), ("MYSQL_DATABASE", name),
+                              ("MYSQL_USER", user), ("MYSQL_PASSWORD", password)) if not v]
+    if missing:
+        raise RuntimeError(
+            "MySQL is configured but %s is empty. Fill every value from the Falix "
+            "database page (Databases -> your database -> Connection details), or "
+            "unset MYSQL_HOST to fall back to the SQLite file." % ", ".join(missing))
+    return "mysql://%s:%s@%s:%s/%s" % (user, password, host, port, name)
+
+
+def _resolve():
+    """Work out which database to use, once, from the environment.
+
+    Order: the MySQL variables, then DATABASE_URL, then the SQLite file. MySQL is
+    what a Falix server uses (Panel -> Databases); SQLite is the fallback that
+    needs nothing set at all.
+    """
+    global BACKEND, TARGET, DISPLAY, DSN, IntegrityError
+    dsn = _mysql_from_env()
+    if dsn is None:
+        dsn = (os.environ.get("DATABASE_URL") or "").strip()
+    if dsn:
+        low = dsn.lower()
+        if low.startswith(("mysql://", "mysql2://", "mariadb://")):
+            BACKEND = "mysql"
+        elif low.startswith(("postgres://", "postgresql://")):
+            BACKEND = "postgres"
+        else:
+            raise RuntimeError(
+                "DATABASE_URL=%r is not a supported database. Use mysql:// or "
+                "postgresql://, or remove it to use the built-in SQLite file."
+                % _mask(dsn))
+        DSN = dsn
+        DISPLAY = _mask(dsn)
+        TARGET = dsn
+        if BACKEND == "mysql":
+            try:
+                import pymysql  # noqa: F401
+            except ImportError:
+                raise RuntimeError(
+                    "DATABASE_URL points at MySQL but the driver is missing. Add "
+                    "'PyMySQL' to requirements.txt (Falix installs it on start) or "
+                    "remove DATABASE_URL to use SQLite.")
+            IntegrityError = _mysql_integrity()
+        else:
+            try:
+                import pg8000.dbapi  # noqa: F401
+            except ImportError:
+                raise RuntimeError(
+                    "DATABASE_URL points at PostgreSQL but the driver is missing. Add "
+                    "'pg8000' to requirements.txt (Falix installs it on start) or "
+                    "remove DATABASE_URL to use SQLite.")
+            IntegrityError = _pg_integrity()
+        log.info("database: managed %s at %s", BACKEND, DISPLAY)
+        return
+    path = (os.environ.get("WOM_DB_PATH") or os.environ.get("WOM_DB")
+            or DEFAULT_SQLITE).strip()
+    path = os.path.abspath(os.path.expanduser(path))
+    BACKEND = "sqlite"
+    TARGET = path
+    DISPLAY = path
+    DSN = None
+    IntegrityError = sqlite3.IntegrityError
+    log.info("database: sqlite file %s", path)
+
+
+def _mysql_integrity():
+    import pymysql
+    return pymysql.err.IntegrityError
+
+
+def _pg_integrity():
+    import pg8000.dbapi
+    return pg8000.dbapi.IntegrityError
+
+
+# --------------------------------------------------------------------- adapters
+
+class _Cursor:
+    """Cursor wrapper that hands back rows addressable by column name."""
+
+    def __init__(self, cur, backend, conn):
+        self._cur = cur
+        self._backend = backend
+        self._conn = conn
+        self._rows = None
+
+    # sqlite cursors expose lastrowid directly; the others need a hand
+    @property
+    def lastrowid(self):
+        if self._backend == "sqlite" or self._backend == "mysql":
+            return self._cur.lastrowid
+        return self._conn.lastval()
+
+    @property
+    def rowcount(self):
+        return getattr(self._cur, "rowcount", -1)
+
+    def _wrap(self, rows):
+        cols = [d[0] for d in (self._cur.description or [])]
+        return [dict(zip(cols, r)) for r in rows]
+
+    def fetchone(self):
+        if self._rows is not None:
+            return self._rows.pop(0) if self._rows else None
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        cols = [d[0] for d in (self._cur.description or [])]
+        return dict(zip(cols, row))
+
+    def fetchall(self):
+        if self._rows is not None:
+            rows, self._rows = self._rows, []
+            return rows
+        return self._wrap(self._cur.fetchall())
+
+    def __iter__(self):
+        if self._rows is None:
+            self._rows = self._wrap(self._cur.fetchall())
+        return iter(self._rows)
+
+
+class _Conn:
+    """Small DB-API shim: same calls on SQLite, MySQL and PostgreSQL."""
+
+    def __init__(self, raw, backend, dsn=None):
+        self.raw = raw
+        self.backend = backend
+        self.dsn = dsn
+
+    # -- SQL rewriting ---------------------------------------------------
+    def _sql(self, sql):
+        if self.backend == "sqlite":
+            return sql
+        out = sql.replace("?", "%s")
+        if self.backend == "mysql":
+            out = out.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "INT AUTO_INCREMENT PRIMARY KEY")
+        else:
+            out = out.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+        return out
+
+    def execute(self, sql, params=()):
+        cur = self.raw.cursor()
+        cur.execute(self._sql(sql), tuple(params))
+        return _Cursor(cur, self.backend, self)
+
+    def executescript(self, script):
+        if self.backend == "sqlite":
+            self.raw.executescript(script)
+            return
+        for stmt in [s.strip() for s in script.split(";")]:
+            if not stmt:
+                continue
+            # MySQL and PostgreSQL have no "IF NOT EXISTS" on CREATE INDEX in
+            # every version; a duplicate index is not worth failing over.
+            try:
+                self.raw.cursor().execute(self._sql(stmt))
+            except Exception as exc:
+                if "exist" not in str(exc).lower():
+                    raise
+
+    def commit(self):
+        self.raw.commit()
+
+    def rollback(self):
+        self.raw.rollback()
+
+    def close(self):
+        self.raw.close()
+
+    # -- helpers ---------------------------------------------------------
+    def columns(self, table):
+        if self.backend == "sqlite":
+            return [r[1] for r in self.raw.execute("PRAGMA table_info(%s)" % table)]
+        if self.backend == "mysql":
+            cur = self.raw.cursor()
+            cur.execute("SHOW COLUMNS FROM %s" % table)
+            return [r[0] for r in cur.fetchall()]
+        cur = self.raw.cursor()
+        cur.execute("SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = %s", (table,))
+        return [r[0] for r in cur.fetchall()]
+
+    def lastval(self):
+        cur = self.raw.cursor()
+        cur.execute("SELECT lastval()")
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def _connect():
+    if BACKEND == "sqlite":
+        path = TARGET
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         c = sqlite3.connect(path, timeout=30, check_same_thread=False)
         c.row_factory = sqlite3.Row
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA foreign_keys=ON")
+        return _Conn(c, "sqlite")
+    if BACKEND == "mysql":
+        import pymysql
+        from urllib.parse import urlparse
+        u = urlparse(DSN.replace("mysql2://", "mysql://").replace("mariadb://", "mysql://"))
+        raw = pymysql.connect(host=u.hostname, port=u.port or 3306,
+                              user=u.username, password=u.password or "",
+                              database=(u.path or "/").lstrip("/"),
+                              autocommit=False, charset="utf8mb4",
+                              # UPDATE ... rowcount must count matched rows, or the
+                              # "update, insert if nothing matched" upserts below
+                              # would insert a duplicate row
+                              client_flag=pymysql.constants.CLIENT.FOUND_ROWS)
+        return _Conn(raw, "mysql", DSN)
+    import pg8000.dbapi
+    from urllib.parse import urlparse
+    u = urlparse(DSN)
+    raw = pg8000.dbapi.connect(user=u.username, password=u.password or "",
+                               host=u.hostname, port=u.port or 5432,
+                               database=(u.path or "/").lstrip("/"))
+    raw.autocommit = False
+    return _Conn(raw, "postgres", DSN)
+
+
+def _conn():
+    c = getattr(_local, "conn", None)
+    if c is None:
+        try:
+            c = _connect()
+        except Exception as exc:
+            log.error("=" * 70)
+            log.error("DATABASE CONNECTION FAILED: %s", DISPLAY)
+            log.error("  %s: %s", type(exc).__name__, exc)
+            log.error("  Fix the database settings and start the server again:")
+            log.error("    MySQL: MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER, MYSQL_PASSWORD")
+            log.error("           (or one DATABASE_URL=mysql://user:pass@host:port/db)")
+            log.error("    SQLite fallback: WOM_DB_PATH to a writable file inside the server folder")
+            log.error("=" * 70)
+            raise
         _local.conn = c
     return c
 
 
+# kept for callers that only want to display where the data lives
+DB_PATH = TARGET
+
+
 def init_db():
+    _resolve()
+    STATUS["backend"] = BACKEND
+    STATUS["target"] = DISPLAY
     c = _conn()
     c.executescript("""
         CREATE TABLE IF NOT EXISTS accounts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT UNIQUE,
+            email VARCHAR(190) UNIQUE,
             pass_hash TEXT,
             pass_salt TEXT,
             created_at INTEGER NOT NULL
@@ -57,7 +340,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             alliance_id INTEGER NOT NULL,
             player_id INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
+            status VARCHAR(32) NOT NULL DEFAULT 'pending',
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS captchas (
@@ -72,7 +355,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             from_id INTEGER NOT NULL,
             to_id INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
+            status VARCHAR(32) NOT NULL DEFAULT 'pending',
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS player_settings (
@@ -98,13 +381,13 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS device_tokens (
             player_id INTEGER PRIMARY KEY,
-            token TEXT,
+            token VARCHAR(128),
             updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS alliances (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            description TEXT DEFAULT '',
+            name VARCHAR(64) UNIQUE NOT NULL,
+            description VARCHAR(255) DEFAULT '',
             leader_id INTEGER NOT NULL,
             min_level INTEGER DEFAULT 1,
             min_score INTEGER DEFAULT 0,
@@ -126,7 +409,7 @@ def init_db():
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS tokens (
-            token TEXT PRIMARY KEY,
+            token VARCHAR(64) PRIMARY KEY,
             device TEXT,
             player_id INTEGER,
             created_at INTEGER NOT NULL
@@ -149,12 +432,13 @@ def init_db():
     c.commit()
     _migrate()
     seed_announcement()
+    self_test()
 
 
 def _migrate():
     """Add columns that newer builds need, without losing an existing database."""
     c = _conn()
-    cols = [r[1] for r in c.execute("PRAGMA table_info(alliances)")]
+    cols = c.columns("alliances")
     if "tournament_points" not in cols:
         c.execute("ALTER TABLE alliances ADD COLUMN tournament_points INTEGER DEFAULT 0")
         c.commit()
@@ -167,6 +451,73 @@ def seed_announcement():
                   ("Welcome", "The server is up. Build your city, train an army and take the map.",
                    int(time.time())))
         c.commit()
+
+
+def self_test():
+    """Write, read back and delete a row. Loud failure beats a silent half-database."""
+    c = _conn()
+    stamp = secrets.token_hex(8)
+    try:
+        c.executescript("""
+            CREATE TABLE IF NOT EXISTS wom_selftest (
+                k VARCHAR(64) PRIMARY KEY,
+                v VARCHAR(64) NOT NULL,
+                ts INTEGER NOT NULL
+            );
+        """)
+        c.execute("DELETE FROM wom_selftest WHERE k=?", ("probe",))
+        c.execute("INSERT INTO wom_selftest (k, v, ts) VALUES (?,?,?)", ("probe", stamp, int(time.time())))
+        c.commit()
+        row = c.execute("SELECT v FROM wom_selftest WHERE k=?", ("probe",)).fetchone()
+        got = row["v"] if row else None
+        c.execute("DELETE FROM wom_selftest WHERE k=?", ("probe",))
+        c.commit()
+        if got != stamp:
+            raise RuntimeError("wrote %r but read back %r" % (stamp, got))
+    except Exception as exc:
+        STATUS["selftest"] = "FAILED"
+        STATUS["selftest_error"] = "%s: %s" % (type(exc).__name__, exc)
+        log.error("=" * 70)
+        log.error("DATABASE SELF-TEST FAILED for %s", DISPLAY)
+        log.error("  %s", exc)
+        log.error("  The server cannot store players like this.")
+        log.error("  Fix the path/permissions (WOM_DB_PATH) or DATABASE_URL, then start again.")
+        log.error("=" * 70)
+        raise
+    STATUS["selftest"] = "ok"
+    STATUS["selftest_error"] = None
+    STATUS["selftest_at"] = int(time.time())
+    log.info("database self-test: write + read + delete ok")
+    return True
+
+
+def status():
+    """Everything /diag shows about the database."""
+    out = dict(STATUS)
+    out["backend"] = BACKEND
+    out["target"] = DISPLAY
+    out["dsn"] = _mask(DSN) if DSN else None
+    try:
+        c = _conn()
+        if BACKEND == "sqlite":
+            out["size_bytes"] = os.path.getsize(TARGET) if os.path.exists(TARGET) else 0
+            out["server_version"] = "sqlite %s" % sqlite3.sqlite_version
+            out["wal"] = True
+            out["tables"] = len([r for r in c.raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")])
+        else:
+            cur = c.raw.cursor()
+            cur.execute("SELECT version()" if BACKEND == "postgres" else "SELECT VERSION()")
+            row = cur.fetchone()
+            out["server_version"] = (row[0] if row else "")[:80]
+            cur.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "
+                        + ("current_schema()" if BACKEND == "postgres" else "DATABASE()"))
+            row = cur.fetchone()
+            out["tables"] = row[0] if row else None
+        out["players"] = len(all_player_ids())
+    except Exception as exc:
+        out["error"] = "%s: %s" % (type(exc).__name__, exc)
+    return out
 
 
 def _hash(password, salt):
@@ -195,7 +546,7 @@ def register(email, password, name=None):
         c.execute("INSERT INTO cities (player_id, data, updated_at) VALUES (?,?,?)",
                   (gameid, json.dumps(new_city()), ts))
         c.commit()
-    except sqlite3.IntegrityError as e:
+    except IntegrityError as e:
         c.rollback()
         return {"ok": False, "error": "Could not create the account: %s" % e}
     return {"ok": True, "gameid": gameid}
@@ -237,9 +588,12 @@ def load_city(player_id):
 
 def save_city(player_id, city):
     c = _conn()
-    c.execute("INSERT INTO cities (player_id, data, updated_at) VALUES (?,?,?) "
-              "ON CONFLICT(player_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
-              (player_id, json.dumps(city), int(time.time())))
+    data = json.dumps(city)
+    ts = int(time.time())
+    cur = c.execute("UPDATE cities SET data=?, updated_at=? WHERE player_id=?", (data, ts, player_id))
+    if not cur.rowcount:
+        c.execute("INSERT INTO cities (player_id, data, updated_at) VALUES (?,?,?)",
+                  (player_id, data, ts))
     c.commit()
 
 
@@ -340,7 +694,9 @@ def join_alliance(alliance_id, player_id):
         return False
     if alliance_of(player_id):
         return False
-    c.execute("INSERT OR REPLACE INTO alliance_members (alliance_id, player_id, role, joined_at) VALUES (?,?,0,?)",
+    c.execute("DELETE FROM alliance_members WHERE alliance_id=? AND player_id=?",
+              (int(alliance_id), int(player_id)))
+    c.execute("INSERT INTO alliance_members (alliance_id, player_id, role, joined_at) VALUES (?,?,0,?)",
               (int(alliance_id), int(player_id), int(time.time())))
     c.commit()
     return True
@@ -394,9 +750,13 @@ def resolve_friend_request(req_id, player_id, status):
 
 def save_settings(player_id, data):
     c = _conn()
-    c.execute("INSERT INTO player_settings (player_id, data, updated_at) VALUES (?,?,?) "
-              "ON CONFLICT(player_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
-              (int(player_id), json.dumps(data), int(time.time())))
+    payload = json.dumps(data)
+    ts = int(time.time())
+    cur = c.execute("UPDATE player_settings SET data=?, updated_at=? WHERE player_id=?",
+                    (payload, ts, int(player_id)))
+    if not cur.rowcount:
+        c.execute("INSERT INTO player_settings (player_id, data, updated_at) VALUES (?,?,?)",
+                  (int(player_id), payload, ts))
     c.commit()
 
 
@@ -423,16 +783,22 @@ def announcements_for(player_id):
 
 def mark_announcement_seen(player_id, ann_id):
     c = _conn()
-    c.execute("INSERT OR IGNORE INTO announcement_seen (player_id, announcement_id) VALUES (?,?)",
-              (int(player_id), int(ann_id)))
-    c.commit()
+    try:
+        c.execute("INSERT INTO announcement_seen (player_id, announcement_id) VALUES (?,?)",
+                  (int(player_id), int(ann_id)))
+        c.commit()
+    except IntegrityError:
+        c.rollback()
 
 
 def set_device_token(player_id, token):
     c = _conn()
-    c.execute("INSERT INTO device_tokens (player_id, token, updated_at) VALUES (?,?,?) "
-              "ON CONFLICT(player_id) DO UPDATE SET token=excluded.token, updated_at=excluded.updated_at",
-              (int(player_id), token, int(time.time())))
+    ts = int(time.time())
+    cur = c.execute("UPDATE device_tokens SET token=?, updated_at=? WHERE player_id=?",
+                    (token, ts, int(player_id)))
+    if not cur.rowcount:
+        c.execute("INSERT INTO device_tokens (player_id, token, updated_at) VALUES (?,?,?)",
+                  (int(player_id), token, ts))
     c.commit()
 
 
@@ -441,7 +807,10 @@ def add_friend(a, b):
     c = _conn()
     ts = int(time.time())
     for x, y in ((a, b), (b, a)):
-        c.execute("INSERT OR IGNORE INTO friends (player_id, friend_id, created_at) VALUES (?,?,?)",
+        if c.execute("SELECT 1 FROM friends WHERE player_id=? AND friend_id=?",
+                     (int(x), int(y))).fetchone():
+            continue
+        c.execute("INSERT INTO friends (player_id, friend_id, created_at) VALUES (?,?,?)",
                   (int(x), int(y), ts))
     c.commit()
 

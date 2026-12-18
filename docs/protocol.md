@@ -5,6 +5,18 @@ of the decompiled ActionScript, not guessed.
 
 ## 1. Boot: HTTP
 
+The mobile build's whole login chain is HTTP, then one raw TCP socket. Exact order,
+with the class that issues each call (`/downloads/wom/decompiled/scripts`):
+
+| # | Call | Body | Response the client needs |
+| - | ---- | ---- | ------------------------- |
+| 1 | `POST /ab/mobile/language/get` | `id`, `version`, `platform`, `mobile_udid` | `{"success":true,"data":<language document as JSON text>}`. The client hands `data` to its own strict JSON decoder; base64 or a byte prefix breaks it. |
+| 2 | `POST /ab/mobile/handshake` | `body` (JSON), `sig` (HMAC-SHA256 of `body`) | `{"success":true,"data":{"token":..,"expires":..,"mobile_udid":..}}`. Sent only after the login screen decides to connect (guest tap, or a stored `Peak-Last-Login-Type_2`). |
+| 3 | `POST /ab/mobile/authenticate` | `token` | `{"success":true,"data":{"ip":..,"port":..,"gameid":..,"sig":..,"timestamp":..,"kid":..}}`. `ip` and `port` are what `WomDocumentConfiguration.init()` turns into `serverUrl`/`serverPort`; without `ip` the connect goes to `undefined`. |
+| 4 | raw TCP | - | see section 2; the first frame is `{"t":"authenticate","c":{"gameUid":..,...}}` |
+
+The web/desktop build uses the older `END_POINT` calls below instead; both are served.
+
 The client talks to `END_POINT` (`wom/controller/command/mobile/MobileExternalInterfaceEventCommand`),
 currently `http://womel.falixsrv.me:21871/ab/`.
 
@@ -48,11 +60,11 @@ Success payloads carry `resultCode: 0`, `resultMessage: ""`. A refusal adds `_r:
 
 ## 4. Boot sequence
 
-1. `authenticate` → `authResponse`
-2. `chatAuthenticate` → `chatAuthenticateResponse`
-3. `userStatus` → `userStatusResponse`
-4. `status` → `statusNotification` (the whole city)
-5. `getMapInfo`, `getLeagueMembers`, `getAlliancesPage` … fill the world screens
+0. `{"t":"authenticate","c":{"gameUid":<id>,"fbid":..,"and_id":..,"ts":..,"sig":..}}` → `authResponse`
+1. `chatAuthenticate` → `chatAuthenticateResponse`
+2. `userStatus` → `userStatusResponse`
+3. `status` → `statusNotification` (the whole city)
+4. `getMapInfo`, `getLeagueMembers`, `getAlliancesPage` … fill the world screens
 
 ## 5. Message types the client sends
 

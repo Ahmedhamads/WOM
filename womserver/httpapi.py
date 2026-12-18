@@ -1,18 +1,42 @@
-"""HTTP side: bootstrap document, registration, health, remote assets.
+"""HTTP side: the mobile login chain, bootstrap document, registration, health.
 
-The client calls, in this order:
-  POST /ab/api            action=getMobileUsers          -> JSON array of ids
-  POST /ab/api            action=getMobileUser&pid=<id>  -> {ip, port, gameid, ...}
-  POST /account/register  email, password                -> {data:{ok, gameid}}
-then it opens the TCP socket to ip:port.
+The client's boot order, read out of the 1.5.2 client itself
+(`wom/controller/command/mobile/HandleRetrieveFlashVarsCommand.as`,
+`MobileExternalInterfaceEventCommand.as`, `wom/service/mobile/MobileConnectionService.as`):
+
+  1. POST /ab/mobile/language/get   id, version, platform, mobile_udid
+       <- {"success":true,"data": <the language document, JSON text>}
+     The client stores `data` as documentConfiguration.lang_definitions and then
+     runs its own strict JSON decoder over it (BootstrapInternationalizationCommand:
+     `pText.install(lang, PJSON.decode(getParameter("lang_definitions")))`).
+     A parse error there leaves the app without text; it must be plain JSON,
+     and it must not be base64 and must not carry a length prefix.
+
+  2. POST /ab/mobile/handshake      body=<json>, sig=<HMAC-SHA256 of body>
+       <- {"success":true,"data":{"token":..,"expires":..,"mobile_udid":..}}
+     Only sent once the app decides to connect: either a stored login type
+     ("Peak-Last-Login-Type_2") or a tap on the guest button on the login screen.
+
+  3. POST /ab/mobile/authenticate   token
+       <- {"success":true,"data":{"ip":..,"port":..,"gameid":..,"sig":..,"timestamp":..}}
+     The client copies this whole object over its document configuration and runs
+     init(), which sets serverUrl from `ip` and serverPort from `port`. No `ip`
+     means it tries to connect to "undefined" - so `ip` and `port` are the two
+     keys that actually matter here.
+
+  4. TCP connect to ip:port, then {"t":"authenticate", ...} over the game protocol.
 """
 
 import base64
+import collections
 import hashlib
 import hmac
 import json
 import logging
 import os
+import socket
+import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -22,162 +46,416 @@ log = logging.getLogger("wom.http")
 
 HANDSHAKE_KEY = b"PeakRocks2013z0_!"
 
-ASSET_DIR = os.environ.get("WOM_ASSET_DIR", os.path.join(os.path.dirname(__file__), "..", "assets-remote"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("WOM_DATA_DIR", os.path.join(_HERE, "..", "data"))
+ASSET_DIR = os.environ.get("WOM_ASSET_DIR", os.path.join(_HERE, "..", "assets-remote"))
 
+# text (default) serves the language document the way the client's own i18n
+# bootstrap reads it; base64 is kept only to reproduce the old behaviour.
+LANG_FORMAT = (os.environ.get("WOM_LANG_FORMAT") or "text").lower()
+
+RECENT = collections.deque(maxlen=60)
+_LANG_CACHE = {}
+
+DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, socket.timeout)
+
+
+# --------------------------------------------------------------------------- lang
+
+def lang_text(lang="en"):
+    """The client's own language document, as the JSON text the client parses.
+
+    `data/lang-*.bin` came out of the SWF's DefineBinaryData tags with two extra
+    leading 0x00 bytes; the client's copy starts at '{' (266,763 bytes for en).
+    The client decodes this with its own strict JSON tokenizer, so the leading
+    NULs make the whole document unparsable. Cut them and check the result here,
+    at startup, instead of on the phone.
+    """
+    key = "ar" if str(lang or "").lower().startswith("ar") else "en"
+    if key in _LANG_CACHE:
+        return _LANG_CACHE[key]
+    path = os.path.join(DATA_DIR, "lang-%s.bin" % key)
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    cut = raw.find(b"{")
+    if cut > 0:
+        log.info("language file %s: dropped %d leading byte(s) before the JSON",
+                 os.path.basename(path), cut)
+        raw = raw[cut:]
+    text = raw.decode("utf-8")
+    try:
+        json.loads(text)
+    except ValueError as exc:
+        raise RuntimeError("language file %s is not valid JSON: %s"
+                           % (os.path.basename(path), exc))
+    _LANG_CACHE[key] = text
+    return text
+
+
+def lang_size(lang="en"):
+    try:
+        return len(lang_text(lang).encode("utf-8"))
+    except Exception as exc:                                  # pragma: no cover
+        return "error: %s" % exc
+
+
+# ----------------------------------------------------------------------- handler
 
 def make_handler(public_host, tcp_port):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        server_version = "wom/1.1"
+        sys_version = ""
+        timeout = 30
+
+        # -- plumbing -------------------------------------------------------
 
         def log_message(self, fmt, *args):
-            log.info("%s %s", self.address_string(), fmt % args)
+            # every request gets one structured line from _finish(); the stdlib
+            # line is only useful when debugging the handler itself.
+            log.debug("%s %s", self.client_ip(), fmt % args)
+
+        def client_ip(self):
+            try:
+                return self.client_address[0]
+            except Exception:
+                return "-"
+
+        def _advertise(self):
+            """Host and port the phone should use for the game socket.
+
+            WOM_PUBLIC_HOST wins when it is a real address; otherwise fall back to
+            the Host header of the request that just arrived, so an unset variable
+            can no longer advertise 0.0.0.0 to the client.
+            """
+            configured = (public_host or "").strip()
+            if configured and configured not in ("0.0.0.0", "::", "[::]", "localhost"):
+                return configured, int(tcp_port)
+            host_header = self.headers.get("Host") if self.headers else None
+            if host_header:
+                name, _, port = host_header.partition(":")
+                if name:
+                    return name, int(tcp_port)
+            return configured or "127.0.0.1", int(tcp_port)
 
         def _send(self, code, body, ctype="application/json"):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Connection", "keep-alive")
             self.end_headers()
             self.wfile.write(body)
+            self.wfile.flush()
+            return len(body)
 
         def _json(self, obj, code=200):
-            self._send(code, json.dumps(obj).encode(), "application/json")
+            return self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+
+        def handle_one_request(self):
+            try:
+                BaseHTTPRequestHandler.handle_one_request(self)
+            except (DROPPED + (OSError,)) as exc:
+                # the phone's app closing the keep-alive socket is normal, and
+                # must never show up as a traceback in the console
+                self.close_connection = True
+                log.info("client %s closed the connection (%s)",
+                         self.client_ip(), type(exc).__name__)
 
         def do_GET(self):
-            path = urlparse(self.path).path
-            if path == "/health":
-                return self._json({"ok": True})
-            if path.startswith("/audio/"):
-                return self._asset(path)
-            if path == "/ab/api":
-                return self._bootstrap({})
-            if path.startswith("/ab/mobile/"):
-                return self._mobile(path[len("/ab/mobile/"):], {})
-            return self._json({"ok": False, "error": "not found"}, 404)
+            self._handle("GET")
 
         def do_POST(self):
+            self._handle("POST")
+
+        def _handle(self, method):
+            started = time.time()
+            self._status = 0
+            self._size = 0
+            self._note = ""
             path = urlparse(self.path).path
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
-            form = {k: v[0] for k, v in parse_qs(raw).items()}
+            try:
+                form = {}
+                if method == "POST":
+                    try:
+                        length = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        length = 0
+                    raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
+                    form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+                self._route(method, path, form)
+            except (DROPPED + (OSError,)):
+                self.close_connection = True
+                self._note = (self._note + " | client aborted the request").strip(" |")
+            except Exception:
+                log.exception("unhandled error on %s %s", method, path)
+                try:
+                    self._json({"ok": False, "error": "server error"}, 500)
+                except Exception:
+                    self.close_connection = True
+            finally:
+                self._finish(method, path, started)
+
+        def _finish(self, method, path, started):
+            ms = (time.time() - started) * 1000.0
+            ua = "-"
+            try:
+                ua = (self.headers.get("User-Agent") or "-")[:70]
+            except Exception:
+                pass
+            line = "%s %s -> %s, %s bytes, %.0f ms, %s" % (
+                method, self.path, self._status or "?", self._size, ms, self.client_ip())
+            if self._note:
+                line += ", " + self._note
+            log.info("%s ua=%s", line, ua)
+            RECENT.append({
+                "at": int(time.time()), "method": method, "path": self.path,
+                "status": self._status, "bytes": self._size, "ip": self.client_ip(),
+                "note": self._note, "ua": ua,
+            })
+
+        # -- routing --------------------------------------------------------
+
+        def _route(self, method, path, form):
+            # a patched client can hand us "//ab/mobile/..." (its base URL keeps
+            # the original byte length); treat it as the same path
+            while "//" in path:
+                path = path.replace("//", "/")
+            if path == "/health":
+                self._status = 200
+                self._size = self._json({"ok": True, "time": int(time.time())})
+                return
+            if path == "/diag":
+                self._diag()
+                return
+            if path.startswith("/audio/"):
+                self._asset(path)
+                return
             if path == "/ab/api":
-                return self._bootstrap(form)
+                self._bootstrap(form)
+                return
             if path == "/account/register":
-                return self._register(form)
+                self._register(form)
+                return
             if path.startswith("/ab/mobile/"):
-                return self._mobile(path[len("/ab/mobile/"):], form)
-            return self._json({"ok": False, "error": "not found"}, 404)
+                self._mobile(path[len("/ab/mobile/"):], form)
+                return
+            self._note = "not found"
+            self._status = 404
+            self._size = self._json({"ok": False, "error": "not found"}, 404)
+
+        def _diag(self):
+            host, port = self._advertise()
+            try:
+                dbinfo = db.status()
+            except Exception as exc:
+                dbinfo = {"error": "%s: %s" % (type(exc).__name__, exc)}
+            self._status = 200
+            self._size = self._json({
+                "server": "wom 1.1",
+                "http_port": self.server.server_address[1],
+                "tcp_port": int(tcp_port),
+                "public_host": host,
+                "public_host_source": ("WOM_PUBLIC_HOST" if (public_host or "").strip()
+                                       not in ("", "0.0.0.0", "::", "[::]", "localhost")
+                                       else "request Host header"),
+                "lang_format": LANG_FORMAT,
+                "lang_en_bytes": lang_size("en"),
+                "lang_ar_bytes": lang_size("ar"),
+                "db": dbinfo,
+                "recent_requests": list(RECENT)[-20:],
+            })
 
         def _bootstrap(self, form):
             action = form.get("action", "")
+            self._note = "action=%s" % (action or "-")
             if action == "getMobileUsers":
-                return self._json(db.all_player_ids())
+                self._status = 200
+                self._size = self._json(db.all_player_ids())
+                return
             if action == "getMobileUser":
                 pid = form.get("pid") or form.get("id") or "1"
                 try:
                     gameid = int(pid)
                 except ValueError:
-                    return self._json({"ok": False, "error": "bad pid"}, 400)
+                    self._status = 400
+                    self._size = self._json({"ok": False, "error": "bad pid"}, 400)
+                    return
                 player = db.get_or_create_player(gameid)
-                return self._json({
-                    "ip": public_host,
-                    "port": str(tcp_port),
+                host, port = self._advertise()
+                self._status = 200
+                self._size = self._json({
+                    "ip": host,
+                    "port": str(port),
                     "gameid": gameid,
                     "name": player.get("name"),
                     "disabletutorials": True,
+                    "oparams": base64.b64encode(json.dumps(
+                        {"raup": self._asset_prefix(host)}).encode()).decode(),
                 })
-            return self._json({"ok": False, "error": "unknown action %r" % action}, 400)
+                return
+            self._status = 400
+            self._size = self._json({"ok": False, "error": "unknown action %r" % action}, 400)
+
+        def _asset_prefix(self, host):
+            http_port = self.server.server_address[1]
+            return "http://%s:%s/audio/" % (host, http_port)
 
         def _mobile(self, action, form):
             """The /ab/mobile/* calls. Envelope is {"success":true,"data":{...}}."""
+            self._note = "mobile:%s" % action
+
             if action == "handshake":
                 body = form.get("body", "")
                 sig = form.get("sig", "")
                 if body:
                     want = hmac.new(HANDSHAKE_KEY, body.encode(), hashlib.sha256).hexdigest()
                     if sig and sig.lower() != want.lower():
-                        log.warning("handshake signature mismatch")
+                        log.warning("handshake signature mismatch (client %s)", self.client_ip())
                 try:
                     info = json.loads(body) if body else {}
                 except ValueError:
                     info = {}
-                device = info.get("and_id") or info.get("ios_udid") or info.get("mobile_udid") or ""
+                if not isinstance(info, dict):
+                    info = {}
+                device = (info.get("and_id") or info.get("ios_udid")
+                          or info.get("mobile_udid") or "")
                 token = db.create_token(device)
-                return self._json({"success": True, "data": {
+                self._note = "mobile:handshake device=%s" % (str(device)[:24] or "-")
+                self._status = 200
+                self._size = self._json({"success": True, "data": {
                     "token": token,
-                    "expires": int(__import__("time").time()) + 2592000,
+                    "expires": int(time.time()) + 2592000,
                     "mobile_udid": device,
+                    "and_id": info.get("and_id"),
+                    "platform": info.get("platform"),
                 }})
+                return
 
             if action == "authenticate":
                 token = form.get("token", "")
                 player = db.token_player(token) if token else None
                 if player is None:
-                    return self._json({"success": False, "data": {"error": "bad token"}})
-                return self._json({"success": True, "data": {
-                    "serverUrl": public_host,
-                    "serverPort": str(tcp_port),
-                    "chatServerUrl": public_host,
-                    "chatServerPort": tcp_port,
+                    self._note = "mobile:authenticate bad token"
+                    self._status = 200
+                    self._size = self._json({"success": False,
+                                             "data": {"errorCode": 4, "error": "bad token"}})
+                    return
+                host, port = self._advertise()
+                self._note = "mobile:authenticate player=%s host=%s" % (player["id"], host)
+                self._status = 200
+                self._size = self._json({"success": True, "data": {
+                    # ip/port are what the client reads (documentConfiguration.init()
+                    # maps ip -> serverUrl, port -> serverPort); the *Url keys are
+                    # harmless duplicates for older builds.
+                    "ip": host,
+                    "port": str(port),
+                    "serverUrl": host,
+                    "serverPort": str(port),
+                    "chatServerUrl": host,
+                    "chatServerPort": port,
                     "gameid": player["id"],
+                    "user": player["id"],
+                    "name": player.get("name"),
                     "sig": "",
-                    "timestamp": int(__import__("time").time()),
+                    "timestamp": int(time.time()),
                     "fbid": "",
                     "kid": "1",
                     "cid": "1",
                     "disabletutorials": True,
                     "token": token,
+                    "oparams": base64.b64encode(json.dumps(
+                        {"raup": self._asset_prefix(host)}).encode()).decode(),
                 }})
+                return
 
             if action == "language/get":
-                # The client puts this straight into documentConfiguration.lang_definitions
-                # and Base64-decodes it, then refuses to connect without it.
-                # Serve the client's own language file, base64-encoded.
-                lang = (form.get("id") or "en").lower()
-                name = "lang-ar.bin" if lang.startswith("ar") else "lang-en.bin"
-                path = os.path.join(os.path.dirname(__file__), "..", "data", name)
-                if not os.path.isfile(path):
-                    return self._json({"success": False, "data": {"errorCode": 0}})
-                with open(path, "rb") as fh:
-                    blob = base64.b64encode(fh.read()).decode()
-                return self._json({"success": True, "data": blob})
+                try:
+                    text = lang_text(form.get("id") or "en")
+                except Exception as exc:
+                    log.error("language document unavailable: %s", exc)
+                    self._status = 200
+                    self._size = self._json({"success": False, "data": {"errorCode": 0}})
+                    return
+                if LANG_FORMAT == "base64":
+                    payload = base64.b64encode(text.encode("utf-8")).decode()
+                else:
+                    payload = text
+                self._note = "mobile:language id=%s bytes=%d as=%s" % (
+                    form.get("id") or "en", len(payload), LANG_FORMAT)
+                self._status = 200
+                self._size = self._json({"success": True, "data": payload})
+                return
 
             if action == "language/set":
-                return self._json({"success": True, "data": {}})
+                self._status = 200
+                self._size = self._json({"success": True, "data": {}})
+                return
 
             if action == "announcement/all":
-                return self._json({"success": True, "data": []})
+                self._status = 200
+                self._size = self._json({"success": True, "data": []})
+                return
 
             if action == "inbox/count":
-                return self._json({"success": True, "data": {"count": 0}})
+                self._status = 200
+                self._size = self._json({"success": True, "data": {"count": 0}})
+                return
 
             if action in ("inbox/retrieve", "inbox/getBlockedFriends"):
-                return self._json({"success": True, "data": []})
+                self._status = 200
+                self._size = self._json({"success": True, "data": []})
+                return
 
             if action == "external/getUrls":
-                return self._json({"success": True, "data": {}})
+                self._status = 200
+                self._size = self._json({"success": True, "data": {}})
+                return
 
             # anything else the client may ask for: acknowledge, empty data
-            log.info("mobile action %r acknowledged", action)
-            return self._json({"success": True, "data": {}})
+            self._note = "mobile:%s (acknowledged)" % action
+            self._status = 200
+            self._size = self._json({"success": True, "data": {}})
 
         def _register(self, form):
+            self._note = "register"
             result = db.register(form.get("email", ""), form.get("password", ""), form.get("name"))
-            return self._json({"data": result})
+            self._status = 200
+            self._size = self._json({"data": result})
 
         def _asset(self, path):
             rel = path[len("/audio/"):].replace("..", "")
             full = os.path.join(ASSET_DIR, rel)
             if not os.path.isfile(full):
-                return self._send(404, b"not found", "text/plain")
+                self._status = 404
+                self._size = self._send(404, b"not found", "text/plain")
+                return
             ctype = "audio/mpeg" if full.endswith(".mp3") else "application/octet-stream"
             with open(full, "rb") as fh:
-                return self._send(200, fh.read(), ctype)
+                self._status = 200
+                self._size = self._send(200, fh.read(), ctype)
 
     return Handler
 
 
+class QuietServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that treats a client reset as one log line, not a traceback."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        ip = client_address[0] if client_address else "-"
+        if isinstance(exc, DROPPED):
+            log.info("client %s dropped the connection (%s)", ip, type(exc).__name__)
+            return
+        log.exception("error handling a request from %s", ip)
+
+
 def serve(public_host, tcp_port, host="0.0.0.0", port=21871):
-    httpd = ThreadingHTTPServer((host, port), make_handler(public_host, tcp_port))
-    log.info("http api listening on %s:%s", host, port)
+    httpd = QuietServer((host, port), make_handler(public_host, tcp_port))
+    log.info("http api listening on %s:%s (game socket advertised as %s:%s)",
+             host, port, public_host or "(request host)", tcp_port)
     return httpd

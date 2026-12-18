@@ -33,7 +33,7 @@ def handler(name):
 def authenticate(sess, content):
     gameid = None
     if isinstance(content, dict):
-        for key in ("gameid", "gid", "user", "plyr", "playerId", "id"):
+        for key in ("gameid", "gameUid", "gid", "user", "plyr", "playerId", "id"):
             if content.get(key) is not None:
                 try:
                     gameid = int(content[key])
