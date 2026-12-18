@@ -71,7 +71,7 @@ Every variable the server reads. `.env.example` has the same list ready to copy.
 | `MYSQL_USER` | empty | for MySQL | Database user, shaped `u{serverId}_random`. |
 | `MYSQL_PASSWORD` | empty | for MySQL | Database password (set it in the Environment tab, never in chat). |
 | `WOM_DB_PATH` | `<server folder>/data/wom.sqlite3` | no | SQLite file used only when no MySQL variable is set. Relative paths resolve against the server folder. |
-| `DATABASE_URL` | empty | no | Managed database instead of SQLite: `mysql://user:pass@host:port/db` or `postgresql://user:pass@host:port/db`. Needs `PyMySQL` / `pg8000` in `requirements.txt`. |
+| `DATABASE_URL` | empty | no | Whole connection string in one variable: `mysql://user:pass@host:port/db` or `postgresql://user:pass@host:port/db`. Needs `PyMySQL` / `pg8000` in `requirements.txt`. Percent-encode special characters in the password (`@` -> `%40`, `#` -> `%23`, `/` -> `%2F`, `:` -> `%3A`, `%` -> `%25`); with the five `MYSQL_*` variables nothing needs encoding. |
 | `WOM_DB` | empty | no | Old name for `WOM_DB_PATH`, still honoured. |
 | `WOM_LANG_FORMAT` | `text` | no | `base64` restores the old `language/get` payload shape. |
 | `WOM_DATA_DIR` | `<server folder>/data` | no | Where the language documents live. |
@@ -91,6 +91,10 @@ newer build needs, and then runs a write/read/delete self-test.
   `database self-test: write + read + delete ok`.
 - If the path is not writable the server stops with a loud block in the console
   instead of half-working, and `GET /diag` shows the same information as JSON.
+- A password may contain `@`, `#`, `/`, `:` or `%` when it goes in `MYSQL_PASSWORD`: the
+  five variables are passed to the driver as they are, never built into a URL and never
+  parsed. In `DATABASE_URL` the password has to be percent-encoded, because that string
+  is a URL.
 - MySQL is the primary database on Falix. Create one in the panel (Databases -> MySQL),
   copy the five values into `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER`,
   `MYSQL_PASSWORD`, and uncomment `PyMySQL` in `requirements.txt` (Falix installs it on
