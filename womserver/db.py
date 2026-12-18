@@ -23,6 +23,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import urllib.parse
 import time
 
 from .world import ensure, new_city
@@ -38,6 +39,7 @@ BACKEND = "sqlite"
 TARGET = DEFAULT_SQLITE
 DISPLAY = DEFAULT_SQLITE
 DSN = None
+PARTS = None
 IntegrityError = sqlite3.IntegrityError
 
 STATUS = {"backend": None, "target": None, "selftest": None, "selftest_error": None,
@@ -45,23 +47,54 @@ STATUS = {"backend": None, "target": None, "selftest": None, "selftest_error": N
 
 _local = threading.local()
 
+# every spelling of every password we have seen, so it can be scrubbed from output
+SECRETS = []
 
-def _mask(dsn):
-    return re.sub(r"://([^:/@]+):[^@/]*@", r"://\1:***@", dsn or "")
+
+def _register_secret(value):
+    if not value:
+        return
+    value = str(value)
+    for form in (value, urllib.parse.quote(value, safe=""),
+                 urllib.parse.quote_plus(value), value.replace(" ", "+")):
+        if form and form not in SECRETS:
+            SECRETS.append(form)
+    SECRETS.sort(key=len, reverse=True)
+
+
+def _mask(text):
+    """Replace the real password (and its encoded forms) anywhere in a string.
+
+    Masking the value beats masking the URL: a password may contain @, #, / or :,
+    so a regex on the connection string either stops at the first @ or raises.
+    """
+    if text is None:
+        return text
+    out = str(text)
+    for secret in SECRETS:
+        if secret and secret in out:
+            out = out.replace(secret, "***")
+    # belt and braces for anything that still looks like user:password@host
+    return re.sub(r"://([^:/@]*):[^@/]*@", r"://\1:***@", out)
 
 
 MYSQL_ENV = ("MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_USER", "MYSQL_PASSWORD")
 
 
 def _mysql_from_env():
-    """Build a DSN from the individual variables, if any of them is set."""
+    """The five MYSQL_* variables as plain values.
+
+    No connection string is built and nothing is parsed here: the values go to the
+    driver as they are, so a password containing @ # / : % works untouched.
+    """
     host = (os.environ.get("MYSQL_HOST") or "").strip()
     name = (os.environ.get("MYSQL_DATABASE") or "").strip()
     user = (os.environ.get("MYSQL_USER") or "").strip()
     if not (host or name or user):
         return None
-    port = (os.environ.get("MYSQL_PORT") or "3306").strip()
+    raw_port = (os.environ.get("MYSQL_PORT") or "3306").strip()
     password = os.environ.get("MYSQL_PASSWORD") or ""
+    _register_secret(password)
     missing = [k for k, v in (("MYSQL_HOST", host), ("MYSQL_DATABASE", name),
                               ("MYSQL_USER", user), ("MYSQL_PASSWORD", password)) if not v]
     if missing:
@@ -69,54 +102,104 @@ def _mysql_from_env():
             "MySQL is configured but %s is empty. Fill every value from the Falix "
             "database page (Databases -> your database -> Connection details), or "
             "unset MYSQL_HOST to fall back to the SQLite file." % ", ".join(missing))
-    return "mysql://%s:%s@%s:%s/%s" % (user, password, host, port, name)
+    try:
+        port = int(raw_port)
+    except ValueError:
+        raise RuntimeError("MYSQL_PORT=%r is not a number." % _mask(raw_port))
+    return {"host": host, "port": port, "database": name, "user": user,
+            "password": password}
+
+
+def _parse_dsn(dsn):
+    """Split scheme://user:pass@host:port/db without urllib.parse.
+
+    A password containing @ or # makes urlparse raise "Invalid IPv6 URL" (or
+    silently drop the tail of the password), so the credentials are cut off at the
+    LAST @, the host ends at the first / after that, and the credentials are
+    percent-decoded. Special characters should be percent-encoded in DATABASE_URL,
+    which is what a provider's ready-made connection string already does.
+    """
+    if "://" not in dsn:
+        raise RuntimeError("DATABASE_URL must look like mysql://user:pass@host:port/db")
+    scheme, rest = dsn.split("://", 1)
+    if "@" in rest:
+        creds, hostpart = rest.rsplit("@", 1)
+    else:
+        creds, hostpart = "", rest
+    user = password = ""
+    if creds:
+        if ":" in creds:
+            user, password = creds.split(":", 1)
+        else:
+            user = creds
+    user = urllib.parse.unquote(user)
+    password = urllib.parse.unquote(password)
+    _register_secret(password)
+    if "/" in hostpart:
+        hostport, database = hostpart.split("/", 1)
+    else:
+        hostport, database = hostpart, ""
+    database = urllib.parse.unquote(database)
+    port = None
+    if hostport.startswith("["):                      # [::1]:3306
+        host, _, tail = hostport.partition("]")
+        host = host.lstrip("[")
+        port = tail.lstrip(":") or None
+    elif ":" in hostport:
+        host, _, port = hostport.rpartition(":")
+    else:
+        host = hostport
+    try:
+        port = int(port) if port else None
+    except ValueError:
+        raise RuntimeError("DATABASE_URL has a non-numeric port: %r" % _mask(port))
+    return {"scheme": scheme.lower(), "host": host, "port": port,
+            "database": database, "user": user, "password": password}
 
 
 def _resolve():
     """Work out which database to use, once, from the environment.
 
-    Order: the MySQL variables, then DATABASE_URL, then the SQLite file. MySQL is
-    what a Falix server uses (Panel -> Databases); SQLite is the fallback that
-    needs nothing set at all.
+    Order: the five MYSQL_* variables, then DATABASE_URL, then the SQLite file.
+    MySQL is what a Falix server uses (Panel -> Databases); SQLite is the fallback
+    that needs nothing set at all.
     """
-    global BACKEND, TARGET, DISPLAY, DSN, IntegrityError
-    dsn = _mysql_from_env()
-    if dsn is None:
-        dsn = (os.environ.get("DATABASE_URL") or "").strip()
+    global BACKEND, TARGET, DISPLAY, DSN, PARTS, IntegrityError
+
+    parts = _mysql_from_env()
+    if parts is not None:
+        BACKEND = "mysql"
+        PARTS = parts
+        DSN = None
+        TARGET = "mysql"
+        DISPLAY = _mask("mysql://%s:%s@%s:%s/%s" % (parts["user"], parts["password"],
+                                                   parts["host"], parts["port"],
+                                                   parts["database"]))
+        _require_driver("mysql")
+        log.info("database: mysql %s:%s/%s as %s (from MYSQL_* variables)",
+                 parts["host"], parts["port"], parts["database"], parts["user"])
+        return
+
+    dsn = (os.environ.get("DATABASE_URL") or "").strip()
     if dsn:
-        low = dsn.lower()
-        if low.startswith(("mysql://", "mysql2://", "mariadb://")):
+        parts = _parse_dsn(dsn)
+        scheme = parts["scheme"]
+        if scheme in ("mysql", "mysql2", "mariadb"):
             BACKEND = "mysql"
-        elif low.startswith(("postgres://", "postgresql://")):
+        elif scheme in ("postgres", "postgresql"):
             BACKEND = "postgres"
         else:
             raise RuntimeError(
-                "DATABASE_URL=%r is not a supported database. Use mysql:// or "
-                "postgresql://, or remove it to use the built-in SQLite file."
-                % _mask(dsn))
+                "DATABASE_URL is not a supported database (found %r). Use mysql:// or "
+                "postgresql://, or remove it to use the built-in SQLite file." % scheme)
+        PARTS = parts
         DSN = dsn
+        TARGET = "managed"
         DISPLAY = _mask(dsn)
-        TARGET = dsn
-        if BACKEND == "mysql":
-            try:
-                import pymysql  # noqa: F401
-            except ImportError:
-                raise RuntimeError(
-                    "DATABASE_URL points at MySQL but the driver is missing. Add "
-                    "'PyMySQL' to requirements.txt (Falix installs it on start) or "
-                    "remove DATABASE_URL to use SQLite.")
-            IntegrityError = _mysql_integrity()
-        else:
-            try:
-                import pg8000.dbapi  # noqa: F401
-            except ImportError:
-                raise RuntimeError(
-                    "DATABASE_URL points at PostgreSQL but the driver is missing. Add "
-                    "'pg8000' to requirements.txt (Falix installs it on start) or "
-                    "remove DATABASE_URL to use SQLite.")
-            IntegrityError = _pg_integrity()
-        log.info("database: managed %s at %s", BACKEND, DISPLAY)
+        _require_driver(BACKEND)
+        log.info("database: managed %s at %s (from DATABASE_URL)", BACKEND, DISPLAY)
         return
+
     path = (os.environ.get("WOM_DB_PATH") or os.environ.get("WOM_DB")
             or DEFAULT_SQLITE).strip()
     path = os.path.abspath(os.path.expanduser(path))
@@ -124,8 +207,30 @@ def _resolve():
     TARGET = path
     DISPLAY = path
     DSN = None
+    PARTS = None
     IntegrityError = sqlite3.IntegrityError
     log.info("database: sqlite file %s", path)
+
+
+def _require_driver(backend):
+    global IntegrityError
+    if backend == "mysql":
+        try:
+            import pymysql  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "MySQL is configured but the driver is missing. Uncomment "
+                "'PyMySQL' in requirements.txt (Falix installs it on start) or remove "
+                "the MYSQL_* variables to use the SQLite file.")
+        IntegrityError = _mysql_integrity()
+    else:
+        try:
+            import pg8000.dbapi  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "PostgreSQL is configured but the driver is missing. Uncomment "
+                "'pg8000' in requirements.txt or remove DATABASE_URL.")
+        IntegrityError = _pg_integrity()
 
 
 def _mysql_integrity():
@@ -262,27 +367,24 @@ def _connect():
         c.execute("PRAGMA journal_mode=WAL")
         c.execute("PRAGMA foreign_keys=ON")
         return _Conn(c, "sqlite")
+    p = PARTS or {}
     if BACKEND == "mysql":
         import pymysql
-        from urllib.parse import urlparse
-        u = urlparse(DSN.replace("mysql2://", "mysql://").replace("mariadb://", "mysql://"))
-        raw = pymysql.connect(host=u.hostname, port=u.port or 3306,
-                              user=u.username, password=u.password or "",
-                              database=(u.path or "/").lstrip("/"),
+        raw = pymysql.connect(host=p.get("host"), port=p.get("port") or 3306,
+                              user=p.get("user"), password=p.get("password") or "",
+                              database=p.get("database") or None,
                               autocommit=False, charset="utf8mb4",
                               # UPDATE ... rowcount must count matched rows, or the
                               # "update, insert if nothing matched" upserts below
                               # would insert a duplicate row
                               client_flag=pymysql.constants.CLIENT.FOUND_ROWS)
-        return _Conn(raw, "mysql", DSN)
+        return _Conn(raw, "mysql", DISPLAY)
     import pg8000.dbapi
-    from urllib.parse import urlparse
-    u = urlparse(DSN)
-    raw = pg8000.dbapi.connect(user=u.username, password=u.password or "",
-                               host=u.hostname, port=u.port or 5432,
-                               database=(u.path or "/").lstrip("/"))
+    raw = pg8000.dbapi.connect(user=p.get("user"), password=p.get("password") or "",
+                               host=p.get("host"), port=p.get("port") or 5432,
+                               database=p.get("database") or None)
     raw.autocommit = False
-    return _Conn(raw, "postgres", DSN)
+    return _Conn(raw, "postgres", DISPLAY)
 
 
 def _conn():
@@ -292,8 +394,8 @@ def _conn():
             c = _connect()
         except Exception as exc:
             log.error("=" * 70)
-            log.error("DATABASE CONNECTION FAILED: %s", DISPLAY)
-            log.error("  %s: %s", type(exc).__name__, exc)
+            log.error("DATABASE CONNECTION FAILED: %s", _mask(DISPLAY))
+            log.error("  %s: %s", type(exc).__name__, _mask(exc))
             log.error("  Fix the database settings and start the server again:")
             log.error("    MySQL: MYSQL_HOST, MYSQL_PORT, MYSQL_DATABASE, MYSQL_USER, MYSQL_PASSWORD")
             log.error("           (or one DATABASE_URL=mysql://user:pass@host:port/db)")
@@ -478,8 +580,8 @@ def self_test():
         STATUS["selftest"] = "FAILED"
         STATUS["selftest_error"] = "%s: %s" % (type(exc).__name__, exc)
         log.error("=" * 70)
-        log.error("DATABASE SELF-TEST FAILED for %s", DISPLAY)
-        log.error("  %s", exc)
+        log.error("DATABASE SELF-TEST FAILED for %s", _mask(DISPLAY))
+        log.error("  %s", _mask(exc))
         log.error("  The server cannot store players like this.")
         log.error("  Fix the path/permissions (WOM_DB_PATH) or DATABASE_URL, then start again.")
         log.error("=" * 70)
@@ -495,8 +597,10 @@ def status():
     """Everything /diag shows about the database."""
     out = dict(STATUS)
     out["backend"] = BACKEND
-    out["target"] = DISPLAY
+    out["target"] = _mask(DISPLAY)
     out["dsn"] = _mask(DSN) if DSN else None
+    out["config_source"] = ("MYSQL_* variables" if PARTS and not DSN else
+                            "DATABASE_URL" if DSN else "WOM_DB_PATH")
     try:
         c = _conn()
         if BACKEND == "sqlite":
