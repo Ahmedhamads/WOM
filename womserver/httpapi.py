@@ -237,6 +237,9 @@ def make_handler(public_host, tcp_port):
             if path == "/account/register":
                 self._register(form)
                 return
+            if path == "/account/login":
+                self._login(form)
+                return
             if path.startswith("/ab/mobile/"):
                 self._mobile(path[len("/ab/mobile/"):], form)
                 return
@@ -416,6 +419,19 @@ def make_handler(public_host, tcp_port):
             self._note = "mobile:%s (acknowledged)" % action
             self._status = 200
             self._size = self._json({"success": True, "data": {}})
+
+        def _login(self, form):
+            """Email + password -> the player id the client then logs in with."""
+            self._note = "login"
+            gameid = db.check_password(form.get("email", ""), form.get("password", ""))
+            self._status = 200
+            if gameid:
+                self._note = "login ok player=%s" % gameid
+                self._size = self._json({"data": {"ok": True, "gameid": gameid}})
+            else:
+                self._note = "login refused"
+                self._size = self._json({"data": {"ok": False,
+                                                  "error": "Wrong email or password"}})
 
         def _register(self, form):
             self._note = "register"
