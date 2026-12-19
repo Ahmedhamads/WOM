@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m27").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m29").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -84,6 +84,20 @@ BUILD = (os.environ.get("WOM_BUILD") or "m27").strip()
 # use the art bundled in the APK, exactly as the offline build did.
 # Persisted in data/server-settings.json; /admin/assets flips it.
 SETTINGS_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "server-settings.json")
+
+
+def _client_unharvested(remaining_ms, period_hours, capacity):
+    """What ConstructableActionCommandHelper.calculateUnharvestedGoldAmount returns.
+
+    (full - remaining) * capacity / full, with full = period * capacity * 3.6e6.
+    Anything above zero means the client treats a City Center tap as a collect
+    and never opens the panel.
+    """
+    full = float(period_hours) * float(capacity) * 3600000.0
+    if full <= 0:
+        return 0
+    remaining = max(0.0, min(full, float(remaining_ms)))
+    return int((full - remaining) * float(capacity) / full)
 
 
 def _experience_for_level(level):
@@ -576,6 +590,15 @@ def make_handler(public_host, tcp_port):
                 "period_hours": period_hours,
                 "capacity": capacity,
                 "prod_age_seconds": max(0, (now - prod) // 1000),
+                # the exact number the client is handed in cityStatus, and what
+                # it makes of it: unharvested > 0 means a tap collects instead of
+                # opening the City Center panel
+                "gold_capacity_remaining_time": render.gold_remaining_ms(city),
+                "client_full_cycle_ms": int(period_hours * capacity * 3600000),
+                "client_unharvested": _client_unharvested(render.gold_remaining_ms(city),
+                                                          period_hours, capacity),
+                "tap_would_collect": _client_unharvested(render.gold_remaining_ms(city),
+                                                         period_hours, capacity) > 0,
                 "players_table_gold": db.mirror_gold(pid),
                 "note": ("gold_ms is null until a tick of this build has run: log in once, "
                          "then reload this page"),
@@ -643,11 +666,18 @@ def make_handler(public_host, tcp_port):
                 # the client's isHealthy() is an exact comparison against its
                 # own health table: anything else is drawn as a damaged
                 # building, and a damaged building's tap asks friends for parts
+                has_job = int(b.get("i", -1)) in {j["instanceId"] for j in jobs}
                 buildings.append({"instance": int(b.get("i", -1)), "type": btype,
                                   "level": level, "finished": bool(b.get("c")),
                                   "health": hp, "expected_health": expected,
                                   "healthy": (expected is None or hp == expected),
-                                  "level_ok": level >= 1})
+                                  "level_ok": level >= 1,
+                                  "has_job": has_job,
+                                  # c:false with no job is what makes the client
+                                  # walk a type's part tables and throw #1010
+                                  "throws_incomplete_walk": (not bool(b.get("c")))
+                                                             and not has_job,
+                                  "staffs_in_save": "s" in b})
             unfinished = [b for b in buildings if not b["finished"]]
             zero_level = [b for b in buildings if not b["level_ok"]]
             self._status = 200

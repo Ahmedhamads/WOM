@@ -100,6 +100,10 @@ def _status_full(player: dict, city: dict) -> dict:
             "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
             "f": int(b.get("f", 0)),
             "c": bool(b.get("c", False)) or int(b["i"]) not in jobbed,
+            # the client builds its staff vector only when "s" is there; an
+            # empty dictionary means "nobody works here", which is true of a
+            # building we never staffed
+            "s": b.get("s") or {},
         })
     for d in city.get("decorations", []) or []:
         buildings.append({
@@ -142,7 +146,7 @@ def _status_full(player: dict, city: dict) -> dict:
         "maxCityPlanSlots": int(city.get("max_city_plan_slots", 3)),
         "cityPlans": _plan_list(city),
         "workerStaff": [],
-        "goldCapacityRemainingTime": _gold_remaining_ms(city),
+        "goldCapacityRemainingTime": gold_remaining_ms(city),
         "viralActions": [],
     }
     return {"cityStatus": city_status, "combatItems": []}
@@ -215,7 +219,7 @@ def _apply_variant(player, payload):
     return payload
 
 
-def _gold_remaining_ms(city):
+def gold_remaining_ms(city):
     """Milliseconds until the City Center's gold stock is full.
 
     The client draws the green "!" on the City Center when
@@ -240,6 +244,10 @@ def _gold_remaining_ms(city):
         return 0
     missing = capacity - stock
     return int(missing * (period_hours / amount) * 3_600_000)
+
+
+# the older private name, kept so nothing that imports it breaks
+_gold_remaining_ms = gold_remaining_ms
 
 
 def _gold_gift(row):
