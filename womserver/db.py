@@ -698,6 +698,12 @@ DEVICE_LOGIN_TTL = 1800
 def bind_device_login(device, player_id):
     """Remember that this handset just signed into an account.
 
+    When two different accounts sign in from the same address inside the window,
+    the address cannot identify either of them, so it is marked ambiguous (0) and
+    the next handshake from it is treated as a plain guest instead of guessing.
+    """
+    """Remember that this handset just signed into an account.
+
     The client's own login screen only knows how to start the guest handshake
     after a successful sign in, so the server carries the account across: the
     next handshake from this device lands in that account instead of a new guest.
@@ -706,8 +712,17 @@ def bind_device_login(device, player_id):
     if not device:
         return False
     c = _conn()
+    now = int(time.time())
+    row = c.execute("SELECT player_id, created_at FROM device_logins WHERE device=?",
+                    (device,)).fetchone()
+    player = int(player_id)
+    if (row and int(row["player_id"]) not in (0, player)
+            and now - int(row["created_at"]) <= DEVICE_LOGIN_TTL):
+        log.warning("two accounts signed in from %s inside the window: not resuming either",
+                    device)
+        player = 0
     c.execute("REPLACE INTO device_logins (device, player_id, created_at) VALUES (?,?,?)",
-              (device, int(player_id), int(time.time())))
+              (device, player, now))
     c.commit()
     return True
 
@@ -726,7 +741,8 @@ def take_device_login(device):
     c.commit()
     if int(time.time()) - int(row["created_at"]) > DEVICE_LOGIN_TTL:
         return None
-    return int(row["player_id"])
+    player = int(row["player_id"])
+    return player if player > 0 else None
 
 
 def new_session(player_id):
