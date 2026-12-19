@@ -81,6 +81,15 @@ def status(player: dict, city: dict) -> dict:
 
 
 def _status_full(player: dict, city: dict) -> dict:
+    # A building without a running job is never "incomplete": the client's
+    # incomplete path (finish marker, tap routing) assumes the type has part
+    # requirements and throws when it does not, which kills the tap silently.
+    jobbed = set()
+    for j in city.get("construction_jobs") or []:
+        try:
+            jobbed.add(int(j.get("instanceId", -1)))
+        except (TypeError, ValueError):
+            pass
     buildings = []
     for b in city.get("buildings", []):
         buildings.append({
@@ -90,7 +99,7 @@ def _status_full(player: dict, city: dict) -> dict:
             "h": int(round(float(b.get("h", 0)))),
             "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
             "f": int(b.get("f", 0)),
-            "c": bool(b.get("c", False)),
+            "c": bool(b.get("c", False)) or int(b["i"]) not in jobbed,
         })
     for d in city.get("decorations", []) or []:
         buildings.append({
@@ -133,7 +142,7 @@ def _status_full(player: dict, city: dict) -> dict:
         "maxCityPlanSlots": int(city.get("max_city_plan_slots", 3)),
         "cityPlans": _plan_list(city),
         "workerStaff": [],
-        "goldCapacityRemainingTime": 0,
+        "goldCapacityRemainingTime": _gold_remaining_ms(city),
         "viralActions": [],
     }
     return {"cityStatus": city_status, "combatItems": []}
@@ -204,6 +213,33 @@ def _apply_variant(player, payload):
     if name == "nohiring":
         cs["hiringInfo"] = []
     return payload
+
+
+def _gold_remaining_ms(city):
+    """Milliseconds until the City Center's gold stock is full.
+
+    The client draws the green "!" on the City Center when
+    now - updatedTimer >= goldCapacityRemainingTime, and it uses the same number
+    to decide how much gold a tap is worth. A constant 0 made the badge permanent
+    and told the client the stock was always full.
+    """
+    stock = float(city.get("gold_stock", 0) or 0)
+    level = 1
+    for b in city.get("buildings", []):
+        if int(b.get("y", 0)) == 10:
+            level = int(b.get("l", 1))
+            break
+    try:
+        from . import domain
+        amount, period_hours, capacity = domain.gold_center(level)
+    except Exception:
+        return 0
+    if capacity <= 0 or amount <= 0:
+        return 0
+    if stock >= capacity:
+        return 0
+    missing = capacity - stock
+    return int(missing * (period_hours / amount) * 3_600_000)
 
 
 def _gold_gift(row):
