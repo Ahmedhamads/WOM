@@ -147,9 +147,10 @@ def _buy_capacity(sess, item):
     if price > gold:
         return _no("buyItem", "Not enough gold", {"itemId": item})
     base = int(sess.city.get("total_resource_capacity", 10000) or 10000)
-    bare = int(base / (1 + 0.1 * count))
-    sess.city["total_resource_capacity"] = int(bare * (1.1 + 0.1 * count))
     sess.city["stockpile_boost_count"] = count + 1
+    # the bare capacity comes from the buildings, so recompute rather than
+    # scaling whatever number happened to be stored
+    eventitems.apply_capacity(sess.city)
     sess.city["gold"] = gold - price
     log.info("store: player %s bought a stockpile boost for %s gold (capacity %s -> %s)",
              sess.player_id, price, base, sess.city["total_resource_capacity"])

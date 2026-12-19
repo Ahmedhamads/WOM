@@ -350,12 +350,16 @@ def set_repair(on):
 
 
 def repair_incomplete(city, completed=None):
-    """Only a building with a running job may be flagged incomplete.
+    """Leave no building in a state the client cannot draw.
 
-    The client draws the finish marker and routes a tap through its incomplete
-    path whenever a building says c:false. That path assumes the building type
-    has part requirements, so a stale flag makes the tap throw before any
-    window opens. A building with no job is complete, whatever the save says.
+    A building is incomplete (our c False, the client's c true) only while a job
+    is running for it. Anything else that is flagged unfinished with no job would
+    be drawn as a construction site with no timer, and its tap would take the
+    client's part-requirements path, which throws for every type whose domain
+    entry has no part table.
+
+    Each building is repaired inside its own try/except: a type we do not know
+    must never take the login down with it.
     """
     if not repair_enabled():
         return 0
@@ -371,20 +375,21 @@ def repair_incomplete(city, completed=None):
             inst = int(b.get("i", -1))
         except (TypeError, ValueError):
             continue
-        if inst in active:
-            # a real construction site: level 0 and incomplete is correct
-            continue
-        if not b.get("c"):
-            # not complete but nothing is building it: it would be drawn as a
-            # site with no timer, and its tap would ask friends for parts
-            b["c"] = True
-            changed += 1
-        if int(b.get("l", 0) or 0) < 1:
-            b["l"] = 1
-            changed += 1
-        if not b.get("h"):
-            b["h"] = domain.health_for(int(b.get("y", 0)), int(b.get("l", 1)))
-            changed += 1
+        try:
+            if inst in active:
+                # a real construction site: level 0 and unfinished is correct
+                continue
+            if not b.get("c"):
+                b["c"] = True
+                changed += 1
+            if int(b.get("l", 0) or 0) < 1:
+                b["l"] = 1
+                changed += 1
+            if not b.get("h"):
+                b["h"] = domain.health_for(int(b.get("y", 0)), int(b.get("l", 1)))
+                changed += 1
+        except Exception:
+            log.exception("could not repair building %s (type %s)", inst, b.get("y"))
     # a job whose building is gone would keep the client's construction state
     # alive forever, so it goes too
     known = set()

@@ -258,6 +258,10 @@ def tick(city: dict, ts_ms=None, completed=None) -> dict:
     cityrules.complete_unit_jobs(city)
     cityrules.produce(city, ts)
     city["prod_ms"] = ts
+    # capacity comes from the City Center and the Stock Piles, so it has to be
+    # recomputed whenever a building finishes or levels up
+    from . import eventitems as _items
+    _items.apply_capacity(city)
     return city
 
 

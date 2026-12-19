@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m33").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m35").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -411,6 +411,9 @@ def make_handler(public_host, tcp_port):
             if path.startswith("/diag/gold"):
                 self._diag_gold()
                 return
+            if path.startswith("/diag/capacity"):
+                self._diag_capacity()
+                return
             if path.startswith("/diag/city"):
                 self._diag_city()
                 return
@@ -641,6 +644,77 @@ def make_handler(public_host, tcp_port):
                 return ("these buildings are not at full health for their level: "
                         "the client draws them damaged and asks friends for parts")
             return "every building is finished and healthy: the client shows normal windows"
+
+        def _diag_capacity(self):
+            """Where a player's resource capacity comes from, and what it blocks.
+
+            /diag/capacity?player=1
+            Capacity is a total split four ways: each resource is capped at a
+            quarter of it, which is the number that actually decides whether an
+            upgrade is affordable.
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                pid = int((qs.get("player") or ["1"])[0])
+            except (TypeError, ValueError):
+                pid = 1
+            try:
+                known = [int(p) for p in db.all_player_ids()]
+            except Exception:
+                known = []
+            if pid not in known:
+                self._status = 200
+                body = {"ok": False, "player": pid, "error": "no such player", "build": BUILD}
+                if self._admin_ok():
+                    body["players"] = known[:50]
+                self._size = self._json(body)
+                return
+            try:
+                city = db.load_city(pid)
+            except Exception as exc:
+                self._status = 500
+                self._size = self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                return
+            from . import domain, eventitems
+            bare = eventitems.bare_capacity(city)
+            total = int(city.get("total_resource_capacity", 10000) or 10000)
+            boosts = int(city.get("stockpile_boost_count", 0) or 0)
+            piles = []
+            for b in city.get("buildings") or []:
+                if int(b.get("y", 0)) == 15:
+                    level = int(b.get("l", 1) or 1)
+                    per = (domain.building(15) or {}).get("storage_capacities_per_level") or []
+                    piles.append({"instance": int(b.get("i", -1)), "level": level,
+                                  "adds": int(per[level - 1]) if len(per) >= level else 0})
+            next_pile = None
+            for p in piles:
+                cost = domain.cost_for(15, p["level"] + 1)
+                if next_pile is None:
+                    next_pile = {"instance": p["instance"], "to_level": p["level"] + 1,
+                                 "lumber": cost["1"], "stone": cost["2"]}
+            center = None
+            for b in city.get("buildings") or []:
+                if int(b.get("y", 0)) == 10:
+                    cost = domain.cost_for(10, int(b.get("l", 1)) + 1)
+                    center = {"level": int(b.get("l", 1)),
+                              "next_level": int(b.get("l", 1)) + 1,
+                              "lumber": cost["1"], "stone": cost["2"],
+                              "capacity_needed_for_it": max(cost["1"], cost["2"]) * 4}
+            self._status = 200
+            self._size = self._json({
+                "ok": True, "build": BUILD, "player": pid,
+                "capacity_bare": bare,
+                "capacity_total": total,
+                "per_resource_cap": total >> 2,
+                "store_boosts": boosts,
+                "stock_piles": piles,
+                "next_stock_pile_upgrade": next_pile,
+                "city_center": center,
+                "note": ("capacity_total is what the client holds in all four resources "
+                         "together; per_resource_cap is the quarter a single resource can "
+                         "reach, which is the number an upgrade cost has to fit under"),
+            })
+            self._note = "diag capacity player=%s total=%s" % (pid, total)
 
         def _diag_city(self):
             """Which buildings the client will draw as construction sites.

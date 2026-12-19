@@ -138,6 +138,60 @@ def gold_per_hour(city):
     return _sum(city, "gold")
 
 
+def bare_capacity(city):
+    """The city's resource capacity before store boosts.
+
+    Taken from the client's own offline rule (MobileConnectionService.offCapacity):
+    every finished building that carries a flat resource_storage_capacity adds
+    it (only the City Center does, 10000), and every Stock Pile adds its
+    storage_capacities_per_level for its current level. The floor is 10000.
+
+    The Stock Pile is the building that grants capacity, so upgrading it has to
+    move this number. It used to be a constant, which is why the pile did
+    nothing.
+    """
+    from . import domain
+    cap = 0
+    for b in city.get("buildings", []) or []:
+        try:
+            level = int(b.get("l", 1) or 1)
+            btype = int(b.get("y", 0))
+        except (TypeError, ValueError):
+            continue
+        if level < 1:
+            continue
+        entry = domain.building(btype) or {}
+        flat = entry.get("resource_storage_capacity")
+        if flat is not None:
+            try:
+                value = float(flat)
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                cap += value
+        if btype == 15:
+            per = entry.get("storage_capacities_per_level") or []
+            if len(per) >= level:
+                try:
+                    cap += float(per[level - 1])
+                except (TypeError, ValueError):
+                    pass
+    if cap < 10000:
+        cap = 10000
+    return int(round(cap))
+
+
+def apply_capacity(city):
+    """Recompute the stored capacity after a building or a boost changed."""
+    bare = bare_capacity(city)
+    count = int(city.get("stockpile_boost_count", 0) or 0)
+    total = int(round(bare * (1 + 0.1 * count)))
+    changed = int(city.get("total_resource_capacity", 0) or 0) != total
+    city["capacity_bare"] = bare
+    city["total_resource_capacity"] = total
+    return changed, total
+
+
 def total_capacity(city):
     return int(city.get("total_resource_capacity", 10000)) + capacity_bonus(city)
 

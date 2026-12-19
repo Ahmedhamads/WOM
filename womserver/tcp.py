@@ -221,8 +221,19 @@ class GameServer:
                             "_r": 1,
                         })]
                     for out_type, out_content in outs:
-                        sess.send(out_type, msg_id, out_content)
-                    sess.save()
+                        try:
+                            sess.send(out_type, msg_id, out_content)
+                        except Exception:
+                            # a dead writer is a disconnect, not a crash
+                            log.warning("could not send %s to player %s",
+                                        out_type, sess.player_id, exc_info=True)
+                            raise ConnectionResetError
+                    try:
+                        sess.save()
+                    except Exception:
+                        # never drop the socket because a save failed: the client
+                        # would only show "server stopped" with no clue
+                        log.exception("could not save player %s", sess.player_id)
                 await writer.drain()
         except (ConnectionResetError, asyncio.IncompleteReadError):
             pass
