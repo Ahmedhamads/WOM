@@ -58,6 +58,11 @@ def main():
     logging.info("language documents: en %s bytes, ar %s bytes",
                  lang_size("en"), lang_size("ar"))
     logging.info("database: %s (%s)", db.DISPLAY, db.BACKEND)
+    from womserver.handlers import _DEFINED
+    dups = {k: v for k, v in _DEFINED.items() if len(v) > 1}
+    if dups:
+        logging.info("message handlers defined more than once (last module wins): %s",
+                     ", ".join(sorted(dups)))
     logging.info("ready: HTTP :%s, game socket :%s", http_port, tcp_port)
 
     try:

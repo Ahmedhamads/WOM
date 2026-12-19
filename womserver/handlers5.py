@@ -234,7 +234,8 @@ def invite_to_alliance(sess, content):
     a = db.alliance_of(sess.player_id)
     if not a:
         return [("inviteToAllianceResponse", render.refuse("You are not in an alliance"))]
-    target = int((content or {}).get("playerId", 0) or 0)
+    # the client's InviteToAllianceRequest serialises {"userId": ...}
+    target = int((content or {}).get("userId", 0) or (content or {}).get("playerId", 0) or 0)
     if not target:
         return [("inviteToAllianceResponse", render.refuse("No such player"))]
     if not db.invite_to_alliance(a["id"], target):
@@ -242,8 +243,11 @@ def invite_to_alliance(sess, content):
     other = ONLINE.get(target)
     if other is not None:
         try:
-            other.send("allianceInvitationReceivedEventNotification",
-                       1, {"allianceId": a["id"], "name": a["name"]})
+            # the client's UserIsInvitedToAllianceNotification reads allianceId,
+            # allianceName and coa
+            other.send("userIsInvitedToAllianceNotification", 1, {
+                "allianceId": a["id"], "allianceName": a["name"],
+                "coa": a.get("coa")})
         except Exception:
             pass
     return [("inviteToAllianceResponse", render.ok())]

@@ -22,11 +22,40 @@ log = logging.getLogger("wom.handlers")
 HANDLERS = {}
 
 
+_DEFINED = {}
+
+
 def handler(name):
+    """Register a message handler, remembering every definition of the name.
+
+    Several handler modules define the same message; the last import wins. The
+    list here is what makes that visible at startup instead of a surprise.
+    """
+    def wrap(fn):
+        _DEFINED.setdefault(name, []).append(fn.__module__)
+        HANDLERS[name] = fn
+        return fn
+    return wrap
+
+
+def _old_handler(name):
     def deco(fn):
         HANDLERS[name] = fn
         return fn
     return deco
+
+
+def _close_other_session(sess, player_id):
+    """Tell an older socket for the same player that it is being replaced."""
+    other = ONLINE.get(int(player_id))
+    if other is None or other is sess:
+        return
+    try:
+        other.send("sessionClosedNotification", 1,
+                   {"disconnecting": True, "reason": 0})
+    except Exception:
+        pass
+    ONLINE.pop(int(player_id), None)
 
 
 @handler("authenticate")
@@ -47,6 +76,7 @@ def authenticate(sess, content):
         if bound is not None:
             if claimed is not None and claimed != bound:
                 log.warning("socket auth: claimed %s but the session belongs to %s", claimed, bound)
+            _close_other_session(sess, bound)
             sess.attach(bound)
             return [("authResponse", render.auth(sess.player))]
         if claimed is not None:
@@ -100,7 +130,14 @@ def _change_messages(sess):
     return [("goldAmountChangedEventNotification",
              {"numberOfGolds": int(sess.city.get("gold", 0) or 0)}),
             ("battlePointsChangedEventNotification",
-             {"battlePoints": int(sess.city.get("battle_points", 0) or 0)})]
+             {"battlePoints": int(sess.city.get("battle_points", 0) or 0)}),
+            ("experiencePointsChangedEventNotification",
+             {"experiencePoints": int(sess.city.get("experience", 0) or 0)}),
+            ("reconPointsChangedEventNotification",
+             {"reconPoints": int(sess.city.get("recon_points", 0) or 0)}),
+            ("eventPointsChangedEventNotification",
+             {"eventPoints": int(sess.city.get("event_points", 0) or 0),
+              "maxEventPointsReached": False})]
 
 
 def _after_change(sess):
@@ -663,7 +700,14 @@ def _captcha_prefix(sess, msg_type):
         if reason:
             challenge = anticheat.issue(sess, reason)
             log.info("captcha issued to player %s (%s)", sess.player_id, reason)
-            out.append(("captchaRequiredEventNotification", challenge))
+            # The client's captcha popup renders a base64 image
+            # (ShowCaptchaEventNotification: captcha/width/height), and the
+            # anticheat here produces a text question, so pushing it would show
+            # the player a broken image. The challenge is kept on the session
+            # for the log instead, and the client's own getNewCaptcha path still
+            # answers normally.
+            log.info("captcha held for player %s (%s): %s", sess.player_id,
+                     challenge.get("reason", ""), challenge.get("question", ""))
     return out
 
 
@@ -701,3 +745,5 @@ from . import handlers2  # noqa: E402,F401
 from . import handlers3  # noqa: E402,F401
 from . import handlers4  # noqa: E402,F401
 from . import handlers5  # noqa: E402,F401
+
+from . import handlers6  # noqa: E402,F401

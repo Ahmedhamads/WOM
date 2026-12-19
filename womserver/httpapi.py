@@ -41,7 +41,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import db
+from . import db, render
+from .registry import ONLINE
 
 log = logging.getLogger("wom.http")
 
@@ -240,6 +241,10 @@ def make_handler(public_host, tcp_port):
             if path == "/ab/api":
                 self._bootstrap(form)
                 return
+            if path == "/admin/gift":
+                self._admin_gift(form)
+                return
+
             if path == "/account/register":
                 self._register(form)
                 return
@@ -440,6 +445,53 @@ def make_handler(public_host, tcp_port):
             self._note = "mobile:%s (acknowledged)" % action
             self._status = 200
             self._size = self._json({"success": True, "data": {}})
+
+        def _admin_gift(self, form):
+            """Give a player gold from another player.
+
+            The client has no send-gift request, so gifts are started here: the
+            recipient gets the gold at once and, if they are online, the thanks
+            popup straight away. Guarded by WOM_ADMIN_KEY when it is set.
+            """
+            key = (os.environ.get("WOM_ADMIN_KEY") or "").strip()
+            if key and form.get("key") != key:
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "bad key"})
+                return
+            if not key and self.client_ip() not in ("127.0.0.1", "::1"):
+                self._status = 403
+                self._size = self._json({"ok": False,
+                                         "error": "set WOM_ADMIN_KEY to allow this from outside"})
+                return
+            try:
+                to_player = int(form.get("to", 0))
+                from_player = int(form.get("from", 0) or 0)
+                amount = int(form.get("amount", 0))
+            except (TypeError, ValueError):
+                self._status = 400
+                self._size = self._json({"ok": False, "error": "to, from and amount must be numbers"})
+                return
+            try:
+                db.add_gold_gift(from_player, to_player, amount)
+            except ValueError as exc:
+                self._status = 400
+                self._size = self._json({"ok": False, "error": str(exc)})
+                return
+            other = ONLINE.get(int(to_player))
+            if other is not None:
+                sender = db.get_or_create_player(from_player) if from_player else {"name": ""}
+                try:
+                    other.send("goldGiftReceivedEventNotification", 1, {
+                        "gift": {"sender": {"gid": int(from_player), "pid": int(from_player),
+                                            "a": render.avatar(sender.get("name"))},
+                                 "amount": int(amount)}})
+                    other.send("goldAmountChangedEventNotification", 1,
+                               {"numberOfGolds": int(db.load_city(to_player).get("gold", 0) or 0)})
+                except Exception:
+                    pass
+            self._note = "admin gift %s -> %s (%s gold)" % (from_player, to_player, amount)
+            self._status = 200
+            self._size = self._json({"ok": True, "to": to_player, "amount": amount})
 
         def _login(self, form):
             """Email + password -> the player id the client then logs in with."""

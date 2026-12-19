@@ -19,12 +19,14 @@ def world_chat(sess, content):
     message = str((content or {}).get("message") or (content or {}).get("text") or "")[:200]
     if not message:
         return [("worldChatResponse", render.ok())]
-    line = {"from": [int(sess.player_id), None, render.avatar(sess.player.get("name"))],
-            "message": message, "ts": cityrules.now_ms()}
+    # the client's WorldChatMessageReceivedEventNotification reads a flat line:
+    # senderPid / message / senderName / isAdmin
+    line = {"senderPid": int(sess.player_id), "message": message,
+            "senderName": sess.player.get("name") or "", "isAdmin": False}
     for pid, other in list(ONLINE.items()):
         if other is not sess:
             try:
-                other.send("worldChatNotification", 1, line)
+                other.send("wChatNotification", 1, line)
             except Exception:
                 pass
     return [("worldChatResponse", render.ok())]

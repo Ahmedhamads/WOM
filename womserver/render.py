@@ -205,3 +205,13 @@ def refuse(message="", **extra):
     out = {"resultCode": 0, "resultMessage": message, "_r": 1}
     out.update(extra)
     return out
+
+
+def parts(city):
+    """Part amounts in the shape the inventory notification expects."""
+    out = {}
+    for k, v in (city.get("parts") or {}).items():
+        n = int(v)
+        if n > 0:
+            out[str(k)] = n
+    return out
