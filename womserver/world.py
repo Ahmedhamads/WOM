@@ -231,7 +231,7 @@ def record_max(city: dict, name: str, value) -> None:
         stats[name] = int(value)
 
 
-def tick(city: dict, ts_ms=None) -> dict:
+def tick(city: dict, ts_ms=None, completed=None) -> dict:
     """Advance time-based state. Called before every status render.
 
     This is where the city actually earns: resource production from finished
@@ -243,7 +243,9 @@ def tick(city: dict, ts_ms=None) -> dict:
     from . import city as cityrules
     # finish first, then earn: a building that completes during this tick
     # starts producing from the same tick onward
-    cityrules.complete_jobs(city)
+    done = cityrules.complete_jobs(city)
+    if completed is not None:
+        completed.extend(done)
     cityrules.complete_unit_jobs(city)
     cityrules.produce(city, ts)
     city["prod_ms"] = ts

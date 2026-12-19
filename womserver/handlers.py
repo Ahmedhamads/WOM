@@ -855,15 +855,57 @@ def _captcha_prefix(sess, msg_type):
     return out
 
 
+def _job_finished_messages(sess, finished):
+    """Tell the client its construction or upgrade job is over.
+
+    Without this the client keeps its own BuildingUpgrade component alive, so the
+    building stays drawn as a construction site and tapping it only offers "ask
+    friends", even though the server already finished it and the status payload
+    says c:true. buildingView carries the finished building so the client updates
+    level, health and the flag in one step.
+    """
+    out = []
+    for job in finished:
+        inst = int(job.get("instanceId", -1))
+        building = cityrules.find_building(sess.city, inst)
+        view = None
+        if building is not None:
+            view = {
+                "l": int(building.get("l", 1)),
+                "i": int(building.get("i", inst)),
+                "y": int(building.get("y", 0)),
+                "h": int(round(float(building.get("h", 0) or 0))),
+                "p": {"x": int(building.get("x", 0)), "y": int(building.get("py", 0))},
+                "f": int(building.get("f", 0)),
+                "c": bool(building.get("c", True)),
+            }
+        payload = {
+            "instanceId": inst,
+            "targetLevel": int(job.get("targetLevel", 1)),
+            "durationRemaining": 0,
+            "type": int(job.get("type", 0)),
+            "buildingIncomplete": False,
+        }
+        if view is not None:
+            payload["buildingView"] = view
+        out.append(("buildingLevelUpgradeJobFinishedEventNotification", payload))
+        log.info("job finished: player=%s instance=%s level=%s",
+                 getattr(sess, "player_id", None), inst, payload["targetLevel"])
+    return out
+
+
 def dispatch(sess, msg_type, content):
+    finished = []
     if sess.city is not None:
-        sess.city = tick(sess.city)
+        sess.city = tick(sess.city, completed=finished)
         cityrules.produce(sess.city)
-        cityrules.complete_jobs(sess.city)
+        finished.extend(cityrules.complete_jobs(sess.city))
         cityrules.complete_unit_jobs(sess.city)
         eventitems.complete_jobs(sess.city)
 
     prefix = _captcha_prefix(sess, msg_type)
+    if finished:
+        prefix = prefix + _job_finished_messages(sess, finished)
     if anticheat.blocks(sess, msg_type):
         return prefix + [anticheat.gated_response(sess, msg_type)]
 
