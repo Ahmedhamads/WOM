@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m24").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m25").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -148,6 +148,8 @@ SOUND_HINTS = ("sound", "sfx", "music", "voice", "audio", "click", "loop", "ambi
 LANG_FORMAT = (os.environ.get("WOM_LANG_FORMAT") or "text").lower()
 
 RECENT = collections.deque(maxlen=60)
+# the instrumented client posts one beacon per step of its status handling here
+CLIENT_STEPS = collections.deque(maxlen=120)
 
 
 def _redact(path):
@@ -387,9 +389,19 @@ def make_handler(public_host, tcp_port):
             if path.startswith("/diag"):
                 if "ui" in path or "btn=" in (self.path or ""):
                     btn = ""
+                    err = ""
                     if "?" in self.path:
-                        btn = parse_qs(self.path.split("?", 1)[1]).get("btn", [""])[0]
-                    log.info("UI tap: %s (from %s)", btn or "?", self.client_ip())
+                        qs_ui = parse_qs(self.path.split("?", 1)[1])
+                        btn = (qs_ui.get("btn") or [""])[0]
+                        err = (qs_ui.get("err") or [""])[0]
+                    if err:
+                        log.info("CLIENT STEP %s FAILED: %s (from %s)", btn or "?", err[:400], self.client_ip())
+                        CLIENT_STEPS.append({"at": int(time.time()), "step": btn, "err": err[:400],
+                                             "ip": self.client_ip()})
+                    else:
+                        log.info("UI tap: %s (from %s)", btn or "?", self.client_ip())
+                        CLIENT_STEPS.append({"at": int(time.time()), "step": btn, "err": "",
+                                             "ip": self.client_ip()})
                     self._note = "UI tap: %s" % (btn or "?")
                     self._status = 200
                     self._size = self._json({"ok": True, "btn": btn})
@@ -581,12 +593,12 @@ def make_handler(public_host, tcp_port):
             self._size = self._json({
                 "ok": True,
                 "build": BUILD,
+                "client_steps": list(CLIENT_STEPS)[-40:],
                 "remote_assets_advertised": REMOTE_ASSETS,
                 "audio_mode": AUDIO_MODE,
                 "asset_fallback": ASSET_FALLBACK,
                 "total_asset_requests": sum(ASSET_HITS.values()),
-                "paths": [{"path": k, "count": v} for k, v in top],
-                "note": ("with remote_assets_advertised false the client uses the art "
+                "paths": [{"path": k, "count": v} for k, v in top],                "note": ("with remote_assets_advertised false the client uses the art "
                          "inside the APK and never asks us for any of this"),
             })
             self._note = "diag assets"
