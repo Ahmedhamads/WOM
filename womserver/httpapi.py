@@ -37,6 +37,7 @@ import os
 import re
 import socket
 import struct
+import zlib
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -74,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m23").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m24").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -107,6 +108,7 @@ def _save_settings(values):
 
 
 _SETTINGS = _load_settings()
+ASSET_FALLBACK = os.environ.get("WOM_ASSET_FALLBACK") or _SETTINGS.get("asset_fallback", "png")
 _env_assets = os.environ.get("WOM_REMOTE_ASSETS")
 if _env_assets is None:
     REMOTE_ASSETS = bool(_SETTINGS.get("remote_assets", False))
@@ -114,6 +116,32 @@ else:
     REMOTE_ASSETS = _env_assets.strip() not in ("0", "no", "false", "")
 # every /audio/ path asked for, so a retry loop is visible in one look
 ASSET_HITS = collections.Counter()
+
+
+def _png(width, height, rgba=(0, 0, 0, 0)):
+    """A tiny valid PNG, built with the standard library."""
+    raw = b"".join(b"\x00" + bytes(rgba) * width for _ in range(height))
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+PLACEHOLDER_PNG = _png(2, 2)
+SILENT_WAV = (b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
+              + b"data" + struct.pack("<I", 0))
+
+# What to answer for an asset we do not have. A 404 makes the client ask again
+# immediately and forever, so the default is a real, decodable placeholder:
+# 200 with a transparent PNG for anything that looks like art, the silent WAV
+# for anything that looks like sound. ASSET_FALLBACK can be 404 to go back.
+IMAGE_HINTS = ("icon", "sd", "hd", "portrait", "background", "texture", "atlas",
+               "button", "panel", "logo", "flag", "banner", "image", "pic")
+SOUND_HINTS = ("sound", "sfx", "music", "voice", "audio", "click", "loop", "ambient")
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -555,6 +583,7 @@ def make_handler(public_host, tcp_port):
                 "build": BUILD,
                 "remote_assets_advertised": REMOTE_ASSETS,
                 "audio_mode": AUDIO_MODE,
+                "asset_fallback": ASSET_FALLBACK,
                 "total_asset_requests": sum(ASSET_HITS.values()),
                 "paths": [{"path": k, "count": v} for k, v in top],
                 "note": ("with remote_assets_advertised false the client uses the art "
@@ -711,10 +740,16 @@ def make_handler(public_host, tcp_port):
                 REMOTE_ASSETS = True
             settings = _load_settings()
             settings["remote_assets"] = bool(REMOTE_ASSETS)
+            mode = (qs.get("mode") or [""])[0].strip().lower()
+            global ASSET_FALLBACK
+            if mode in ("png", "wav", "404"):
+                ASSET_FALLBACK = mode
+                settings["asset_fallback"] = mode
             saved = _save_settings(settings)
             log.info("remote assets %s (saved: %s)", "on" if REMOTE_ASSETS else "off", saved)
             self._status = 200
             self._size = self._json({"ok": True, "remote_assets": REMOTE_ASSETS,
+                                     "asset_fallback": ASSET_FALLBACK,
                                      "saved": saved,
                                      "note": ("reload the game so it asks for the bootstrap "
                                               "again; this setting survives a restart")})
@@ -1032,9 +1067,21 @@ def make_handler(public_host, tcp_port):
                         self._status = 200
                         self._size = self._send(200, fh.read(), ctype)
                     return
-            # The game's sounds are remote assets from the original host and are
-            # not inside the APK or the SWF, so there is nothing real to send.
-            # WOM_AUDIO_MODE picks the answer: 404 (default), silent or empty.
+            # The asset is not in the APK or the SWF: it lived on the original
+            # game's CDN. A 404 makes the client ask again immediately and
+            # forever, which stalls whatever was waiting for it, so the default
+            # answer is a real decodable placeholder with a 200.
+            lower = name.lower()
+            if ASSET_FALLBACK == "png":
+                if any(h in lower for h in SOUND_HINTS) and not any(h in lower for h in IMAGE_HINTS):
+                    self._status = 200
+                    self._size = self._send(200, SILENT_WAV, "audio/wav")
+                    self._note = "placeholder sound: %s" % name[:40]
+                    return
+                self._status = 200
+                self._size = self._send(200, PLACEHOLDER_PNG, "image/png")
+                self._note = "placeholder image: %s" % name[:40]
+                return
             self._note = "audio %s: %s" % (AUDIO_MODE, name[:40])
             if AUDIO_MODE == "silent":
                 self._status = 200
