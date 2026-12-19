@@ -178,6 +178,58 @@ def variant_of(player_id):
     return _VARIANT.get(int(player_id), "full")
 
 
+def minimal_status(player, city):
+    """A city payload with only what the client cannot load without.
+
+    Used when building the full one raises: the client gets its buildings and
+    its dimensions and can draw the city, instead of sitting on "city is
+    loading" while the traceback goes to the log.
+    """
+    buildings = []
+    for b in city.get("buildings", []) or []:
+        try:
+            buildings.append({"l": int(b.get("l", 1)), "i": int(b["i"]),
+                              "y": int(b.get("y", 0)),
+                              "h": int(round(float(b.get("h", 0) or 0))),
+                              "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
+                              "f": int(b.get("f", 0)), "c": False})
+        except Exception:
+            continue
+    res = city.get("resources", {}) or {}
+    return {"cityStatus": {
+        "ownerLevel": int(city.get("owner_level", 1)),
+        "ownerBattlePoints": int(city.get("battle_points", 0)),
+        "alliance": None,
+        "numberOfWorkers": int(city.get("number_of_workers", 1)),
+        "dimensions": {"numberOfRows": int(city.get("grid", {}).get("rows", 200)),
+                       "numberOfColumns": int(city.get("grid", {}).get("cols", 200))},
+        "constructionJobs": [],
+        "interruptedConstructionJobs": [],
+        "repairBuildingJobs": [],
+        "totalResourceCapacity": eventitems.total_capacity(city),
+        "buildings": buildings,
+        "stocksByInstanceId": {},
+        "unitAmounts": {},
+        "allianceUnitAmounts": {},
+        "deployedUnits": {},
+        "friendWatchPostDeployedUnits": [],
+        "resourceAmounts": [0, int(res.get("1", 0)), int(res.get("2", 0)),
+                            int(res.get("3", 0)), int(res.get("4", 0))],
+        "unitLevels": dict(city.get("unit_levels") or {}),
+        "recruitedUnits": list(city.get("recruited_units") or []),
+        "activeRecruitmentJob": None,
+        "activeTrainJobs": [],
+        "hiringInfo": [],
+        "beastView": None,
+        "beastLevelBonusTuples": [],
+        "maxCityPlanSlots": int(city.get("max_city_plan_slots", 3)),
+        "cityPlans": [],
+        "workerStaff": [],
+        "goldCapacityRemainingTime": gold_remaining_ms(city),
+        "viralActions": [],
+    }, "combatItems": []}
+
+
 def _apply_variant(player, payload):
     pid = int((player or {}).get("id", 0) or 0)
     name = _VARIANT.get(pid)

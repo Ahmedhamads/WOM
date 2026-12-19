@@ -197,7 +197,15 @@ def user_status(sess, content):
 def status(sess, content):
     # A status request is always answered: the client asked, so it gets the city
     # back even when nothing changed. The counters are still deduped.
-    status_payload = render.status(sess.player, sess.city)
+    try:
+        status_payload = render.status(sess.player, sess.city)
+    except Exception:
+        # a payload we cannot build must not leave the client on "city is
+        # loading" with no way in: log the whole traceback and send the city
+        # without the optional parts
+        log.exception("status payload failed for player %s; sending the minimal one",
+                      sess.player_id)
+        status_payload = render.minimal_status(sess.player, sess.city)
     sess.last_status_sig = _signature(status_payload)
     return [("statusNotification", status_payload)] + _change_messages(sess)
 
@@ -224,6 +232,8 @@ def _change_messages(sess):
             {"experiencePoints": int(sess.city.get("experience", 0) or 0)},
         "reconPointsChangedEventNotification":
             {"reconPoints": int(sess.city.get("recon_points", 0) or 0)},
+        "resourceCapacityUpdatedEventNotification":
+            {"newCapacity": int(sess.city.get("total_resource_capacity", 10000) or 10000)},
         "eventPointsChangedEventNotification":
             {"eventPoints": int(sess.city.get("event_points", 0) or 0),
              "maxEventPointsReached": False},
