@@ -15,6 +15,7 @@ Network page: set WOM_TCP_PORT to it.
 import asyncio
 import logging
 import os
+import socket
 import threading
 
 from womserver import db
@@ -23,32 +24,67 @@ from womserver.mux import PortMux
 from womserver.tcp import GameServer
 
 
+def _free_port(preferred, avoid=()):
+    """A port nothing is listening on, starting from `preferred`."""
+    avoid = set(int(a) for a in avoid)
+    for candidate in [preferred] + list(range(int(preferred) + 1, int(preferred) + 60)):
+        if candidate in avoid or candidate > 65535:
+            continue
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("0.0.0.0", candidate))
+            return candidate
+        except OSError:
+            continue
+        finally:
+            probe.close()
+    raise SystemExit("no free port near %s" % preferred)
+
+
 def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    http_port = int(os.environ.get("SERVER_PORT") or os.environ.get("WOM_HTTP_PORT") or 55400)
-    tcp_port = int(os.environ.get("WOM_TCP_PORT") or (http_port + 1))
+    public_port = int(os.environ.get("SERVER_PORT") or os.environ.get("WOM_HTTP_PORT") or 55400)
+    raw_tcp = (os.environ.get("WOM_TCP_PORT") or "").strip()
+    tcp_port = int(raw_tcp) if raw_tcp else public_port + 1
     public_host = (os.environ.get("WOM_PUBLIC_HOST") or "").strip()
 
     db.init_db()
 
     # Falix publishes one port per app, so by default that single port carries
     # both the HTTP API and the game socket: the mux looks at the first bytes of
-    # each connection and routes it. Set WOM_SINGLE_PORT=0 to go back to two.
+    # each connection and routes it. WOM_SINGLE_PORT=0 goes back to two ports.
     single = os.environ.get("WOM_SINGLE_PORT", "1").strip().lower() not in ("0", "false", "no")
+    if tcp_port == public_port:
+        # Someone set the game port to the public one. That used to crash the
+        # server on start; the mux carries both instead.
+        logging.warning("WOM_TCP_PORT (%s) is the public port: the game socket will "
+                        "share it through the mux", tcp_port)
+        single = True
+
     if single:
-        internal = int(os.environ.get("WOM_HTTP_INTERNAL_PORT") or (http_port + 20))
-        httpd = serve(public_host, http_port, host="127.0.0.1", port=internal)
+        internal_http = int(os.environ.get("WOM_HTTP_INTERNAL_PORT") or 0) or \
+            _free_port(public_port + 20, {public_port})
+        game_bind = public_port + 1 if tcp_port == public_port else tcp_port
+        if game_bind == public_port or game_bind == internal_http:
+            game_bind = _free_port(public_port + 1, {public_port, internal_http})
+        httpd = serve(public_host, public_port, host="127.0.0.1", port=internal_http)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        mux = PortMux("0.0.0.0", http_port, httpd.RequestHandlerClass,
-                      ("127.0.0.1", internal), ("127.0.0.1", tcp_port))
+        mux = PortMux("0.0.0.0", public_port, httpd.RequestHandlerClass,
+                      ("127.0.0.1", internal_http), ("127.0.0.1", game_bind))
         threading.Thread(target=mux.serve_forever, daemon=True).start()
-        logging.info("one public port: :%s carries HTTP and the game socket "
-                     "(http internal :%s, game :%s)", http_port, internal, tcp_port)
+        logging.info("mode: ONE PUBLIC PORT - :%s carries HTTP and the game socket "
+                     "(http internal :%s, game server :%s)",
+                     public_port, internal_http, game_bind)
+        if tcp_port != public_port and tcp_port != game_bind:
+            logging.info("WOM_TCP_PORT %s is not used; the game socket answers on :%s",
+                         tcp_port, public_port)
+        tcp_port = game_bind
     else:
-        httpd = serve(public_host, tcp_port, port=http_port)
+        httpd = serve(public_host, tcp_port, port=public_port)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        logging.info("mode: TWO PORTS - HTTP :%s, game socket :%s", public_port, tcp_port)
 
     if public_host and public_host not in ("0.0.0.0", "::", "[::]", "localhost"):
         logging.info("advertising %s for the game socket", public_host)
@@ -63,12 +99,20 @@ def main():
     if dups:
         logging.info("message handlers defined more than once (last module wins): %s",
                      ", ".join(sorted(dups)))
-    logging.info("ready: HTTP :%s, game socket :%s", http_port, tcp_port)
+    logging.info("ready: HTTP :%s, game socket :%s", public_port, tcp_port)
 
-    try:
-        asyncio.run(GameServer(port=tcp_port).serve_forever())
-    except KeyboardInterrupt:
-        pass
+    while True:
+        try:
+            asyncio.run(GameServer(port=tcp_port).serve_forever())
+            return
+        except OSError as exc:
+            # never die on a port clash: move the game socket and keep serving
+            logging.error("game socket could not bind :%s (%s); trying another port",
+                          tcp_port, exc)
+            tcp_port = _free_port(tcp_port + 1, {public_port})
+            logging.info("game socket moved to :%s", tcp_port)
+        except KeyboardInterrupt:
+            return
 
 
 if __name__ == "__main__":
