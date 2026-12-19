@@ -92,7 +92,7 @@ def authenticate(sess, content):
                          claimed, bound)
             _close_other_session(sess, bound)
             sess.attach(bound)
-            return _auth_messages(sess)
+            return [("authResponse", render.auth(sess.player))]
         if claimed is not None:
             log.warning("socket auth without a valid session secret (player %s)", claimed)
     gameid = None
@@ -107,27 +107,7 @@ def authenticate(sess, content):
     if gameid is None:
         gameid = 1
     sess.attach(gameid)
-    return _auth_messages(sess)
-
-
-def _auth_messages(sess):
-    """authResponse, plus the user status the client assumes it already has.
-
-    HandleStatusNotificationCommand runs executeViralActionSpecificOperations,
-    which reads userInfo.viralActions. That vector is only filled by
-    userStatusResponse, and DefaultUserInfo leaves it null, so a client that
-    gets a city status before its first user status throws TypeError #1009 in
-    that walk. Sending the user status with the login answer removes the gap.
-    """
-    out = [("authResponse", render.auth(sess.player))]
-    try:
-        gifts = db.unclaimed_gold_gifts(sess.player_id) if sess.player_id else []
-        if gifts:
-            db.mark_gold_gifts_notified([g["id"] for g in gifts])
-        out.append(("userStatusResponse", render.user_status(sess.player, sess.city, gifts)))
-    except Exception:
-        log.exception("could not send the user status with the login answer")
-    return out
+    return [("authResponse", render.auth(sess.player))]
 
 
 @handler("chatAuthenticate")

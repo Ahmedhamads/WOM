@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m29").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m30").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
