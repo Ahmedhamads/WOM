@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 import logging
 
 from . import anticheat, db
@@ -29,6 +30,11 @@ class Session:
         self.captcha = None
         self.captcha_required = False
         self.captcha_failures = 0
+        self._rate_start = time.time()
+        self._rate_count = 0
+        self._pushed = 0
+        self.last_status_sig = None
+        self.last_counters = {}
 
     def attach(self, player_id):
         self.player_id = int(player_id)
@@ -45,6 +51,24 @@ class Session:
     def send(self, msg_type, msg_id, content):
         payload = json.dumps({"t": msg_type, "m": msg_id, "c": content}, separators=(",", ":"))
         self.writer.write(encode_frame(self.cipher, payload))
+        self._note_push(msg_type, len(payload))
+
+    def _note_push(self, msg_type, size):
+        """Message-level log line, with the rate, so a flood is visible at once."""
+        now = time.time()
+        if now - self._rate_start >= 1.0:
+            self._rate_start = now
+            self._rate_count = 0
+        self._rate_count += 1
+        self._pushed += 1
+        # first 150 lines in full, then one line every 50 so a flood cannot bury
+        # the rest of the log
+        if self._pushed <= 150 or self._pushed % 50 == 0:
+            log.info("PUSH t=%s %dB player=%s (%.0f msg/s, %d total)",
+                     msg_type, size, self.player_id, self._rate_count, self._pushed)
+        if self._rate_count == 40:
+            log.warning("push rate is high for player %s: %d messages this second",
+                        self.player_id, self._rate_count)
 
     def send_keepalive(self):
         self.writer.write(encode_frame(self.cipher, KEEPALIVE_IN))
@@ -99,7 +123,7 @@ class GameServer:
                     if sess.player_id is None and msg_type not in ("authenticate", "chatAuthenticate"):
                         log.warning("unauthenticated %r from %s", msg_type, peer)
                         continue
-                    log.info("REQ t=%s player=%s", msg_type, sess.player_id)
+                    log.info("REQ t=%s %dB player=%s", msg_type, len(text), sess.player_id)
                     try:
                         outs = dispatch(sess, msg_type, content)
                     except Exception:

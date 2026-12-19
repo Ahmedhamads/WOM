@@ -36,6 +36,7 @@ import logging
 import os
 import re
 import socket
+import struct
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,10 +53,26 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("WOM_DATA_DIR", os.path.join(_HERE, "..", "data"))
 ASSET_DIR = os.environ.get("WOM_ASSET_DIR", os.path.join(_HERE, "..", "assets-remote"))
 
-# One MPEG-1 Layer III frame of silence (128 kbps, 44.1 kHz): what the client
-# gets for a sound we do not have.
-SILENT_MP3 = bytes([0xFF, 0xFB, 0x90, 0x64]) + b"\x00" * 413
-SILENT_AUDIO = (os.environ.get("WOM_SILENT_AUDIO") or "1").strip().lower() not in ("0", "false", "no")
+def _silent_wav(seconds=1.0, rate=22050):
+    """A real, fully formed silent WAV.
+
+    A hand-made one-frame MP3 is not a valid stream for every decoder, and the
+    client loads these on the main thread, so a malformed file is the last thing
+    it should get. This is plain 16-bit mono PCM.
+    """
+    frames = int(rate * seconds)
+    data = b"\x00\x00" * frames
+    header = b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt "
+    header += struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+    header += b"data" + struct.pack("<I", len(data))
+    return header + data
+
+
+SILENT_WAV = _silent_wav()
+# silent | 404 | empty  - the client's own audio fetch is what it is; 404 is the
+# safest answer (no decoder involvement), the others are there to switch without
+# a new build.
+AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -546,15 +563,17 @@ def make_handler(public_host, tcp_port):
                         self._status = 200
                         self._size = self._send(200, fh.read(), ctype)
                     return
-            if SILENT_AUDIO:
-                # The game's sounds are remote assets from the original host and
-                # are not inside the APK or the SWF, so there is nothing real to
-                # send. One silent frame keeps the client quiet instead of
-                # erroring on every sound; drop the real files in the audio
-                # folder and they are served under the same names.
-                self._note = "audio placeholder: %s" % name[:40]
+            # The game's sounds are remote assets from the original host and are
+            # not inside the APK or the SWF, so there is nothing real to send.
+            # WOM_AUDIO_MODE picks the answer: 404 (default), silent or empty.
+            self._note = "audio %s: %s" % (AUDIO_MODE, name[:40])
+            if AUDIO_MODE == "silent":
                 self._status = 200
-                self._size = self._send(200, SILENT_MP3, "audio/mpeg")
+                self._size = self._send(200, SILENT_WAV, "audio/wav")
+                return
+            if AUDIO_MODE == "empty":
+                self._status = 200
+                self._size = self._send(200, b"", "audio/mpeg")
                 return
             self._status = 404
             self._size = self._send(404, b"not found", "text/plain")
