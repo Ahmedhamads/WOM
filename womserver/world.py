@@ -67,7 +67,7 @@ def new_city() -> dict:
         "recon_points": 0,
         "grid": {"rows": GRID_ROWS, "cols": GRID_COLS},
         "buildings": [
-            {"i": 1, "y": TOWN_CENTER, "l": 1, "x": -16, "py": -16, "h": 1000, "f": 0, "c": False}
+            {"i": 1, "y": TOWN_CENTER, "l": 1, "x": -16, "py": -16, "h": 1000, "f": 0, "c": True}
         ],
         "construction_jobs": [],
         "units": {},
@@ -125,7 +125,26 @@ def ensure(city: dict) -> dict:
     city.setdefault("total_resource_capacity", 10000)
     city.setdefault("owner_level", 1)
     city.setdefault("number_of_workers", 1)
+    _finish_standing_city_center(city)
     return city
+
+
+def _finish_standing_city_center(city: dict) -> None:
+    """A City Center with no job on it is a finished building.
+
+    Older saves carried it with c=False, which the client draws as a
+    construction site: tapping it opens that window, whose only action is "ask
+    friends for help", instead of the building's own options.
+    """
+    jobs = {int(j.get("instanceId", -1)) for j in (city.get("construction_jobs") or [])}
+    for b in city.get("buildings") or []:
+        if int(b.get("y", 0)) != TOWN_CENTER:
+            continue
+        if b.get("c"):
+            continue
+        if int(b.get("i", -1)) in jobs:
+            continue
+        b["c"] = True
 
 
 def bump(city: dict, name: str, amount=1) -> int:

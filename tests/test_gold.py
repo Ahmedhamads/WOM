@@ -150,3 +150,11 @@ def test_a_tick_stamps_the_city_so_a_paste_can_be_read():
     assert sess.city.get("gold_ms") is None
     support.run(sess, "status", {})
     assert sess.city.get("gold_ms") is not None, "gold_ms is the marker that production ran"
+
+
+def test_an_admin_key_in_the_url_never_reaches_the_log():
+    from womserver.httpapi import _redact
+    assert _redact("/admin/gold?player=1&amount=5&key=SECRET") == "/admin/gold?player=1&amount=5&key=***"
+    assert _redact("/admin/gift?to=1&KEY=SECRET&amount=5") == "/admin/gift?to=1&KEY=***&amount=5"
+    assert _redact("/diag/gold?player=1") == "/diag/gold?player=1"
+    assert _redact("") == ""

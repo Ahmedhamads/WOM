@@ -310,10 +310,82 @@ class _Conn:
             out = out.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
         return out
 
-    def execute(self, sql, params=()):
+    # -- surviving a dropped connection -----------------------------------
+    @staticmethod
+    def _retry_safe(sql):
+        """Statements that can run twice without changing the result.
+
+        A SELECT never writes. An UPDATE or DELETE with the same parameters
+        lands on the same row state, so running it again is harmless. An INSERT
+        is not: if the server ran it before dropping the connection, a retry
+        would create a second row.
+        """
+        head = (sql or "").strip().split(None, 1)
+        return bool(head) and head[0].upper() in ("SELECT", "WITH", "UPDATE", "DELETE")
+
+    @staticmethod
+    def _is_lost(exc):
+        """Did this exception mean the connection itself is gone?"""
+        if type(exc).__name__ == "InterfaceError":
+            # pymysql raises this before sending, when the connection is already
+            # closed: the statement never reached the server
+            return True
+        args = getattr(exc, "args", ())
+        code = args[0] if args and isinstance(args[0], int) else None
+        if code in (2006, 2013, 2055):
+            return True
+        text = str(exc).lower()
+        return "gone away" in text or "lost connection" in text or "server closed" in text
+
+    def _reconnect(self):
+        log.warning("database connection was lost; reconnecting")
+        try:
+            self.raw.close()
+        except Exception:
+            pass
+        fresh = _connect()
+        self.raw = fresh.raw
+        self.backend = fresh.backend
+        self.dsn = fresh.dsn
+        _local.conn = self
+
+    def _keepalive(self):
+        """Do not let a long idle period hand the next request a dead socket."""
+        if self.backend == "sqlite":
+            return
+        if time.time() - getattr(self, "last_used", 0) < 30:
+            return
+        ping = getattr(self.raw, "ping", None)
+        if ping is None:
+            return
+        try:
+            ping(reconnect=True)
+        except Exception as exc:
+            log.warning("database ping failed (%s); reconnecting", type(exc).__name__)
+            self._reconnect()
+
+    def _execute_once(self, sql, params):
         cur = self.raw.cursor()
         cur.execute(self._sql(sql), tuple(params))
         return _Cursor(cur, self.backend, self)
+
+    def execute(self, sql, params=()):
+        self._keepalive()
+        try:
+            out = self._execute_once(sql, params)
+        except Exception as exc:
+            if self.backend == "sqlite" or not self._is_lost(exc):
+                raise
+            log.warning("database connection lost (%s: %s)", type(exc).__name__, str(exc)[:120])
+            self._reconnect()
+            if not (self._retry_safe(sql) or type(exc).__name__ == "InterfaceError"):
+                log.error("not retrying %r: the server may already have run it",
+                          (sql or "").strip().split(None, 1)[:1])
+                raise
+            log.info("retrying the statement once on the new connection")
+            out = self._execute_once(sql, params)
+        self.last_used = time.time()
+        return out
 
     def executescript(self, script):
         if self.backend == "sqlite":

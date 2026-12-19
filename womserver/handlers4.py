@@ -7,8 +7,8 @@ import logging
 
 from . import city as cityrules
 from . import db, domain, quests, render
-from .handlers import HANDLERS, _after_change, handler
-from .registry import ONLINE
+from .handlers import HANDLERS, _after_change, chat_deliver, chat_identity, chat_line, handler
+from .registry import CHAT_ONLINE, ONLINE
 
 log = logging.getLogger("wom.handlers4")
 
@@ -16,19 +16,17 @@ log = logging.getLogger("wom.handlers4")
 # ------------------------------------------------------------------- chat
 @handler("worldChat")
 def world_chat(sess, content):
-    message = str((content or {}).get("message") or (content or {}).get("text") or "")[:200]
-    if not message:
+    message = str((content or {}).get("message") or (content or {}).get("text") or "").strip()[:200]
+    pid, name = chat_identity(sess)
+    if not message or pid is None:
         return [("worldChatResponse", render.ok())]
     # the client's WorldChatMessageReceivedEventNotification reads a flat line:
-    # senderPid / message / senderName / isAdmin
-    line = {"senderPid": int(sess.player_id), "message": message,
-            "senderName": sess.player.get("name") or "", "isAdmin": False}
-    for pid, other in list(ONLINE.items()):
-        if other is not sess:
-            try:
-                other.send("wChatNotification", 1, line)
-            except Exception:
-                pass
+    # senderPid / message / senderName / isAdmin, and it marks a line as the
+    # player's own by comparing senderPid with his game id, so the sender has to
+    # receive his own line back or it never appears on his screen
+    line = chat_line(sess, message)
+    log.info("chat world: %s (%s): %s", name, pid, message)
+    chat_deliver(set(CHAT_ONLINE) | set(ONLINE), "wChatNotification", line)
     return [("worldChatResponse", render.ok())]
 
 

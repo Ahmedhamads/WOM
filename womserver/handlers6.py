@@ -10,7 +10,7 @@ import logging
 
 from . import db, render
 from . import city as cityrules
-from .handlers import _after_change, handler
+from .handlers import _after_change, chat_deliver, chat_identity, chat_line, handler
 from .registry import ONLINE
 
 log = logging.getLogger("wom.handlers6")
@@ -29,28 +29,22 @@ def _no(name, message):
 
 # ------------------------------------------------------------------ chat
 def _chat_line(sess, message):
-    return {"senderPid": int(sess.player_id),
-            "message": message,
-            "senderName": sess.player.get("name") or "",
-            "isAdmin": False}
+    return chat_line(sess, message)
 
 
 @handler("allianceChat")
 def alliance_chat(sess, content):
-    message = str((content or {}).get("message") or (content or {}).get("text") or "")[:200]
-    if not message:
+    message = str((content or {}).get("message") or (content or {}).get("text") or "").strip()[:200]
+    pid, name = chat_identity(sess)
+    if not message or pid is None:
         return _ok("allianceChat")
-    alliance = db.alliance_of(sess.player_id)
+    alliance = db.alliance_of(pid)
     if not alliance:
         return _no("allianceChat", "You are not in an alliance")
     line = _chat_line(sess, message)
-    for row in db.alliance_members(alliance["id"]):
-        other = ONLINE.get(int(row["player_id"]))
-        if other is not None and other is not sess:
-            try:
-                other.send("aChatNotification", 1, line)
-            except Exception:
-                pass
+    members = [int(row["player_id"]) for row in db.alliance_members(alliance["id"])]
+    log.info("chat alliance %s: %s (%s): %s", alliance["id"], name, pid, message)
+    chat_deliver(members, "aChatNotification", line)
     return _ok("allianceChat")
 
 
