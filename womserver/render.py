@@ -100,10 +100,6 @@ def _status_full(player: dict, city: dict) -> dict:
             "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
             "f": int(b.get("f", 0)),
             "c": bool(b.get("c", False)) or int(b["i"]) not in jobbed,
-            # the client builds its staff vector only when "s" is there; an
-            # empty dictionary means "nobody works here", which is true of a
-            # building we never staffed
-            "s": b.get("s") or {},
         })
     for d in city.get("decorations", []) or []:
         buildings.append({
