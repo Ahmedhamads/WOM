@@ -152,10 +152,19 @@ def record_max(city: dict, name: str, value) -> None:
 def tick(city: dict, ts_ms=None) -> dict:
     """Advance time-based state. Called before every status render.
 
-    Resource production, build-job completion and gold accrual hook in here.
+    This is where the city actually earns: resource production from finished
+    buildings, gold from event items, and any construction or training whose
+    timer ran out while nobody was looking. Without it the numbers never move.
     """
     ensure(city)
-    city["prod_ms"] = ts_ms if ts_ms is not None else now_ms()
+    ts = ts_ms if ts_ms is not None else now_ms()
+    from . import city as cityrules
+    # finish first, then earn: a building that completes during this tick
+    # starts producing from the same tick onward
+    cityrules.complete_jobs(city)
+    cityrules.complete_unit_jobs(city)
+    cityrules.produce(city, ts)
+    city["prod_ms"] = ts
     return city
 
 

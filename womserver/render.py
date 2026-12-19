@@ -31,7 +31,7 @@ def auth(player: dict, server_time_ms: int | None = None) -> dict:
     }
 
 
-def user_status(player: dict, city: dict) -> dict:
+def user_status(player: dict, city: dict, gold_gifts=None) -> dict:
     status = {
         "tutorial": '{"enabled":false}',
         "serverSpeed": 1,
@@ -52,6 +52,7 @@ def user_status(player: dict, city: dict) -> dict:
         "tillNextSpin": 0,
         "unlockedTavernCards": _tavern_cards(city),
         "unlockedExtraBeastIds": [],
+        "offlineReceivedGoldGifts": [_gold_gift(g) for g in (gold_gifts or [])],
         "resourceGifts": [],
         "visibleQuests": quests.payload(city),
         "claimedQuests": list(city.get("claimed_quests") or []),
@@ -131,6 +132,13 @@ def status(player: dict, city: dict) -> dict:
         "viralActions": [],
     }
     return {"cityStatus": city_status, "combatItems": []}
+
+
+def _gold_gift(row):
+    """One received gold gift, in the shape GoldGift.createGoldGift reads."""
+    sender = int(row.get("from_player") or 0)
+    return {"sender": {"gid": sender, "pid": sender, "a": 0},
+            "amount": int(row.get("amount", 0))}
 
 
 # -- helpers mirroring the offline layer's small renderers -------------------

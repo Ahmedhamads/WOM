@@ -31,6 +31,26 @@ def handler(name):
 
 @handler("authenticate")
 def authenticate(sess, content):
+    # The socket is bound to whoever the HTTP authenticate reply was issued to:
+    # that reply's `sig` comes back here. A named gameid alone is not trusted
+    # when a valid secret is present.
+    if isinstance(content, dict):
+        claimed = None
+        for key in ("gameUid", "gameid", "gid", "user", "plyr", "playerId", "id"):
+            if content.get(key) is not None:
+                try:
+                    claimed = int(content[key])
+                    break
+                except (TypeError, ValueError):
+                    continue
+        bound = db.session_player(content.get("sig"))
+        if bound is not None:
+            if claimed is not None and claimed != bound:
+                log.warning("socket auth: claimed %s but the session belongs to %s", claimed, bound)
+            sess.attach(bound)
+            return [("authResponse", render.auth(sess.player))]
+        if claimed is not None:
+            log.warning("socket auth without a valid session secret (player %s)", claimed)
     gameid = None
     if isinstance(content, dict):
         for key in ("gameid", "gameUid", "gid", "user", "plyr", "playerId", "id"):
@@ -57,18 +77,35 @@ def chat_authenticate(sess, content):
 
 @handler("userStatus")
 def user_status(sess, content):
-    return [("userStatusResponse", render.user_status(sess.player, sess.city))]
+    gifts = db.unclaimed_gold_gifts(sess.player_id) if sess.player_id else []
+    if gifts:
+        db.mark_gold_gifts_notified([g["id"] for g in gifts])
+        sess.city = db.load_city(sess.player_id)
+    return [("userStatusResponse", render.user_status(sess.player, sess.city, gifts))]
 
 
 @handler("status")
 def status(sess, content):
-    return [("statusNotification", render.status(sess.player, sess.city))]
+    return ([("statusNotification", render.status(sess.player, sess.city))]
+            + _change_messages(sess))
+
+
+def _change_messages(sess):
+    """The status payload plus the two counters the client listens to.
+
+    goldAmountChangedEventNotification and battlePointsChangedEventNotification
+    are what move the numbers on screen; without them gold and points only
+    refresh on a full login.
+    """
+    return [("goldAmountChangedEventNotification",
+             {"numberOfGolds": int(sess.city.get("gold", 0) or 0)}),
+            ("battlePointsChangedEventNotification",
+             {"battlePoints": int(sess.city.get("battle_points", 0) or 0)})]
 
 
 def _after_change(sess):
-    """Successful city mutations push a fresh statusNotification, exactly like
-    the offline layer's offReply does."""
-    return [("statusNotification", render.status(sess.player, sess.city))]
+    """Successful city mutations push a fresh status plus the counters."""
+    return [("statusNotification", render.status(sess.player, sess.city))] + _change_messages(sess)
 
 
 @handler("constructBuilding")
@@ -277,8 +314,9 @@ def quick_attack(sess, content):
 def end_attack(sess, content):
     pend = sess.pending_attack
     if not pend:
-        return [("endAttackResponse", render.refuse("No attack in progress")),
-                ("statusNotification", render.status(sess.player, sess.city))]
+        return ([("endAttackResponse", render.refuse("No attack in progress")),
+                 ("statusNotification", render.status(sess.player, sess.city))]
+                + _change_messages(sess))
     defender_id = int(pend["defender_uid"])
     defender = db.get_or_create_player(defender_id)
     defender_city = db.load_city(defender_id)
@@ -321,13 +359,16 @@ def end_attack(sess, content):
     if other is not None and other is not sess:
         try:
             other.send("statusNotification", 1, render.status(other.player, other.city))
+            for out_type, out_content in _change_messages(other):
+                other.send(out_type, 1, out_content)
             other.send("getAttackLogsResponse", 1,
                        {"resultCode": 0, "logs": db.get_attack_logs(defender_id, 20)})
         except Exception:
             pass
 
-    return [("endAttackResponse", response),
-            ("statusNotification", render.status(sess.player, sess.city))]
+    return ([("endAttackResponse", response),
+             ("statusNotification", render.status(sess.player, sess.city))]
+            + _change_messages(sess))
 
 
 @handler("getAttackLogs")
