@@ -333,6 +333,22 @@ def cancel_unit_job(city, instance_id=None, unit_id=None):
     return 1, "Nothing is being trained there"
 
 
+# The save repairs can be turned off without an upload: WOM_REPAIR=0 in the
+# environment, or /admin/repair?on=0 while the server runs. That makes the
+# repair a single switch when a build has to be bisected.
+REPAIR_ENABLED = [os.environ.get("WOM_REPAIR", "1").strip() != "0"]
+
+
+def repair_enabled():
+    return REPAIR_ENABLED[0]
+
+
+def set_repair(on):
+    REPAIR_ENABLED[0] = bool(on)
+    log.info("save repairs %s", "on" if REPAIR_ENABLED[0] else "off")
+    return REPAIR_ENABLED[0]
+
+
 def repair_incomplete(city):
     """Only a building with a running job may be flagged incomplete.
 
@@ -341,6 +357,8 @@ def repair_incomplete(city):
     has part requirements, so a stale flag makes the tap throw before any
     window opens. A building with no job is complete, whatever the save says.
     """
+    if not repair_enabled():
+        return 0
     active = set()
     for j in city.get("construction_jobs") or []:
         try:
@@ -382,6 +400,23 @@ def repair_incomplete(city):
             city["construction_jobs"].remove(j)
             log.info("dropped a job for a building that does not exist: %s", jid)
             changed += 1
+    # A type that cannot carry the incomplete flag must not sit in a job either:
+    # the client would draw it as a site with a timer it can never finish, and
+    # its indicator walk would still see a building it thinks is unfinished.
+    zeroed = 0
+    for j in list(city.get("construction_jobs") or []):
+        b = find_building(city, int(j.get("instanceId", -1)))
+        if b is None:
+            continue
+        if domain.carries_incomplete(int(b.get("y", 0))):
+            continue
+        if int(j.get("finish_at_ms", 0) or 0) > 0:
+            j["finish_at_ms"] = 0
+            zeroed += 1
+    if zeroed:
+        done = complete_jobs(city)
+        log.info("finished %d job(s) on building types that cannot be drawn as sites", len(done))
+        changed += zeroed
     if changed:
         log.info("repaired %d building state(s) the client cannot draw", changed)
     return changed

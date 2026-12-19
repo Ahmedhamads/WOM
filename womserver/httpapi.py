@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m30").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m31").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -460,6 +460,9 @@ def make_handler(public_host, tcp_port):
             if path == "/admin/gold":
                 self._admin_gold(form)
                 return
+            if path.startswith("/admin/repair"):
+                self._admin_repair()
+                return
             if path.startswith("/admin/level"):
                 self._admin_level()
                 return
@@ -476,6 +479,24 @@ def make_handler(public_host, tcp_port):
             self._note = "not found"
             self._status = 404
             self._size = self._json({"ok": False, "error": "not found"}, 404)
+
+        def _admin_repair(self):
+            """Turn the save repairs on or off at runtime.
+
+            GET /admin/repair?on=0   stop repairing building state
+            GET /admin/repair?on=1   repair again
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            if not self._admin_ok():
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "admin key required"}, 403)
+                return
+            on = str((qs.get("on") or ["1"])[0]).strip() not in ("0", "false", "off", "no")
+            from . import city as cityrules
+            state = cityrules.set_repair(on)
+            self._status = 200
+            self._size = self._json({"ok": True, "build": BUILD, "repair": state})
+            self._note = "admin repair on=%s" % state
 
         def _admin_level(self):
             """Put a player at a given level, the way the client measures it.
@@ -677,7 +698,10 @@ def make_handler(public_host, tcp_port):
                                   # walk a type's part tables and throw #1010
                                   "throws_incomplete_walk": (not bool(b.get("c")))
                                                              and not has_job,
-                                  "staffs_in_save": "s" in b})
+                                  "staffs_in_save": "s" in b,
+                                  # False means this type has no part table, so
+                                  # the client must never see it as incomplete
+                                  "can_be_incomplete": domain.carries_incomplete(btype)})
             unfinished = [b for b in buildings if not b["finished"]]
             zero_level = [b for b in buildings if not b["level_ok"]]
             self._status = 200
