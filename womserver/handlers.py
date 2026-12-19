@@ -364,6 +364,8 @@ def start_attack(sess, content):
     defender_city = db.load_city(defender_uid)
     payload = combat.start_attack(sess.player, sess.city, defender_uid, defender_city,
                                   defender.get("name"), quick=False)
+    log.info("attack started: player %s -> %s (guid %s)", sess.player_id,
+             defender_uid, payload.get("guid"))
     sess.pending_attack = {
         "defender_uid": defender_uid,
         "guid": payload["guid"],
@@ -411,6 +413,9 @@ def end_attack(sess, content):
         if alliance:
             db.add_tournament_points(alliance["id"], star * 20)
 
+    log.info("attack ended: player %s -> %s, star %s, report %d bytes",
+             sess.player_id, defender_id, star,
+             len(json.dumps(report, default=str)))
     response = {
         "resultCode": 0,
         "resultMessage": "",

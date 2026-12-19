@@ -36,6 +36,9 @@ def start_attack(attacker, attacker_city, defender_uid, defender_city, defender_
         "bpGainEnabled": True,
         "npcDefender": None,
         "defenderNpcClanId": None,
+        # the client builds its defender profile from this triple; without it
+        # StartAttackResponse.deserialize throws and the battle never starts
+        "defender": [int(defender_uid), None, defender_name or ""],
         "defenderGameUid": int(defender_uid),
         "defenderName": defender_name,
         "defenderCity": _city_status(defender_city),
