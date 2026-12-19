@@ -27,6 +27,24 @@ def building(type_id):
     return None
 
 
+def carries_incomplete(type_id):
+    """Can this building type be sent as "incomplete" without breaking the client?
+
+    The client's incomplete walk reads the type's per-level part requirements
+    (buildingSpecificInfo[1][completedCount]). A type whose domain entry has no
+    part_requirements table has no such entry, so the read throws #1010 and the
+    rest of the status handling dies. The City Center (10) is exempt: it takes
+    the staff branch, and the client marks it incomplete itself while it is
+    being upgraded.
+    """
+    type_id = int(type_id)
+    if type_id == 10:
+        return True
+    b = building(type_id) or {}
+    parts = b.get("part_requirements")
+    return bool(parts)
+
+
 def size_for(type_id):
     b = building(type_id)
     if not b:

@@ -5,7 +5,7 @@ Every shape here is copied from the client's own offline simulation
 the real server sends is exactly what the client already knows how to read.
 """
 
-from . import eventitems, quests
+from . import domain, eventitems, quests
 from .beasts import beast_view
 from .world import now_ms
 
@@ -99,7 +99,10 @@ def _status_full(player: dict, city: dict) -> dict:
             "h": int(round(float(b.get("h", 0)))),
             "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
             "f": int(b.get("f", 0)),
-            "c": bool(b.get("c", False)) or int(b["i"]) not in jobbed,
+            # A type with no part requirements cannot carry the flag at all:
+            # the client's incomplete walk reads that table and throws #1010.
+            "c": (bool(b.get("c", False)) or int(b["i"]) not in jobbed
+                  or not domain.carries_incomplete(int(b.get("y", 0)))),
         })
     for d in city.get("decorations", []) or []:
         buildings.append({
