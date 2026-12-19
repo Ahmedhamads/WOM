@@ -99,10 +99,14 @@ def _status_full(player: dict, city: dict) -> dict:
             "h": int(round(float(b.get("h", 0)))),
             "p": {"x": int(b.get("x", 0)), "y": int(b.get("py", 0))},
             "f": int(b.get("f", 0)),
-            # A type with no part requirements cannot carry the flag at all:
-            # the client's incomplete walk reads that table and throws #1010.
-            "c": (bool(b.get("c", False)) or int(b["i"]) not in jobbed
-                  or not domain.carries_incomplete(int(b.get("y", 0)))),
+            # "c" is the client's INCOMPLETE flag: true means still under
+            # construction (its own offline layer writes c:true when it places a
+            # site and c:false when the job finishes). Our save stores the
+            # opposite, complete, so it is inverted here. Sending it straight
+            # through marked every finished building as a construction site.
+            # ...and only ever true when a job is actually running, so the
+            # client always has a component to skip the building with
+            "c": (not bool(b.get("c", False))) and int(b["i"]) in jobbed,
         })
     for d in city.get("decorations", []) or []:
         buildings.append({

@@ -349,7 +349,7 @@ def set_repair(on):
     return REPAIR_ENABLED[0]
 
 
-def repair_incomplete(city):
+def repair_incomplete(city, completed=None):
     """Only a building with a running job may be flagged incomplete.
 
     The client draws the finish marker and routes a tap through its incomplete
@@ -371,18 +371,20 @@ def repair_incomplete(city):
             inst = int(b.get("i", -1))
         except (TypeError, ValueError):
             continue
+        if inst in active:
+            # a real construction site: level 0 and incomplete is correct
+            continue
+        if not b.get("c"):
+            # not complete but nothing is building it: it would be drawn as a
+            # site with no timer, and its tap would ask friends for parts
+            b["c"] = True
+            changed += 1
         if int(b.get("l", 0) or 0) < 1:
-            # level 0 is not a state the client can draw: it indexes its
-            # per-level tables with level-1 and reads past the end
             b["l"] = 1
-            b["h"] = domain.health_for(int(b.get("y", 0)), 1)
             changed += 1
         if not b.get("h"):
             b["h"] = domain.health_for(int(b.get("y", 0)), int(b.get("l", 1)))
-        if b.get("c") or inst in active:
-            continue
-        b["c"] = True
-        changed += 1
+            changed += 1
     # a job whose building is gone would keep the client's construction state
     # alive forever, so it goes too
     known = set()
@@ -400,23 +402,6 @@ def repair_incomplete(city):
             city["construction_jobs"].remove(j)
             log.info("dropped a job for a building that does not exist: %s", jid)
             changed += 1
-    # A type that cannot carry the incomplete flag must not sit in a job either:
-    # the client would draw it as a site with a timer it can never finish, and
-    # its indicator walk would still see a building it thinks is unfinished.
-    zeroed = 0
-    for j in list(city.get("construction_jobs") or []):
-        b = find_building(city, int(j.get("instanceId", -1)))
-        if b is None:
-            continue
-        if domain.carries_incomplete(int(b.get("y", 0))):
-            continue
-        if int(j.get("finish_at_ms", 0) or 0) > 0:
-            j["finish_at_ms"] = 0
-            zeroed += 1
-    if zeroed:
-        done = complete_jobs(city)
-        log.info("finished %d job(s) on building types that cannot be drawn as sites", len(done))
-        changed += zeroed
     if changed:
         log.info("repaired %d building state(s) the client cannot draw", changed)
     return changed

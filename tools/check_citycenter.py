@@ -110,7 +110,8 @@ def main():
         city = city_of(client)
         center = next(b for b in city["buildings"] if int(b["y"]) == 10)
         check("city has a City Center", bool(center), center)
-        check("the City Center is sent as complete", center["c"] is True, center)
+        check("the City Center is sent as complete (c is the incomplete flag)",
+              center["c"] is False, center)
 
         # ---- the "!" badge and the tap read this number ------------------
         remaining = city["goldCapacityRemainingTime"]
@@ -184,7 +185,7 @@ def main():
         check("FINISH moved the building to level 2", int(center["l"]) == 2, center["l"])
         check("FINISH cleared the job", not (city.get("constructionJobs") or []),
               city.get("constructionJobs"))
-        check("FINISH left the building complete", bool(center["c"]), center["c"])
+        check("FINISH left the building complete", center["c"] is False, center["c"])
 
         # ---- a stale incomplete flag is repaired -------------------------
         stored = db.load_city(1)
@@ -195,7 +196,7 @@ def main():
         client = FakeClient(HOST, TCP)
         call(client, "authenticate", {"gameid": 1}, expect="authResponse")
         city = city_of(client)
-        stale = [b for b in city["buildings"] if not b["c"]]
+        stale = [b for b in city["buildings"] if b["c"]]
         check("no building is sent incomplete without a job", not stale, stale)
 
         # ---- the attack gate: put the player at level 9 -------------------
