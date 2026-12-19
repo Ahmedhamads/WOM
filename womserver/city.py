@@ -353,16 +353,37 @@ def repair_incomplete(city):
             inst = int(b.get("i", -1))
         except (TypeError, ValueError):
             continue
+        if int(b.get("l", 0) or 0) < 1:
+            # level 0 is not a state the client can draw: it indexes its
+            # per-level tables with level-1 and reads past the end
+            b["l"] = 1
+            b["h"] = domain.health_for(int(b.get("y", 0)), 1)
+            changed += 1
+        if not b.get("h"):
+            b["h"] = domain.health_for(int(b.get("y", 0)), int(b.get("l", 1)))
         if b.get("c") or inst in active:
             continue
         b["c"] = True
-        if int(b.get("l", 0) or 0) < 1:
-            b["l"] = 1
-        if not b.get("h"):
-            b["h"] = domain.health_for(int(b.get("y", 0)), int(b.get("l", 1)))
         changed += 1
+    # a job whose building is gone would keep the client's construction state
+    # alive forever, so it goes too
+    known = set()
+    for b in city.get("buildings", []) or []:
+        try:
+            known.add(int(b.get("i", -1)))
+        except (TypeError, ValueError):
+            pass
+    for j in list(city.get("construction_jobs") or []):
+        try:
+            jid = int(j.get("instanceId", -1))
+        except (TypeError, ValueError):
+            jid = -1
+        if jid not in known:
+            city["construction_jobs"].remove(j)
+            log.info("dropped a job for a building that does not exist: %s", jid)
+            changed += 1
     if changed:
-        log.info("repaired %d building(s) left flagged incomplete with no job", changed)
+        log.info("repaired %d building state(s) the client cannot draw", changed)
     return changed
 
 

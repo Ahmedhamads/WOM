@@ -138,12 +138,25 @@ def main():
               city["goldCapacityRemainingTime"] == 10800000,
               city["goldCapacityRemainingTime"])
 
-        banked = call(client, "bankGold", {})
-        check("the tap is answered", (banked or {}).get("_r") in (None, 0), banked)
-        amounts = gold_pushes(client)
-        check("the client is told the new gold total", bool(amounts), amounts)
-        check("the client is told the banked amount",
-              bool(amounts) and amounts[-1] >= 3, amounts)
+        client.send("bankGold", {}, 1)
+        seen = {}
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            try:
+                for raw in client.recv(1, timeout=0.2):
+                    msg = json.loads(raw)
+                    seen[msg.get("t")] = msg.get("c")
+            except (socket.timeout, TimeoutError):
+                break
+        check("the tap is answered",
+              (seen.get("bankGoldResponse") or {}).get("_r") in (None, 0),
+              seen.get("bankGoldResponse"))
+        banked = seen.get("goldBankedEventNotification") or {}
+        check("the collect reports 3 gold", banked.get("bankedGold") == 3, banked)
+        check("the collect hands back a full-cycle countdown",
+              banked.get("remainingTime") == 43200000, banked)
+        total = (seen.get("goldAmountChangedEventNotification") or {}).get("numberOfGolds")
+        check("the client is told the new gold total", total == 2003, total)
         city = city_of(client)
         check("the stock is empty again", float(city.get("goldStock", 0) or 0) < 1.0,
               city.get("goldStock"))

@@ -56,9 +56,16 @@ def bank_gold(sess, content):
     if banked > 0:
         sess.city["gold"] = int(sess.city.get("gold", 0)) + banked
         sess.city["gold_stock"] = stock - banked
+    # The client rebuilds its gold countdown from this number
+    # (HandleGoldBankedEventNotificationCommand: new GoldCapacityInfo(remainingTime,
+    # getTimer())). Sending 0 told it the stock was already full, which drew the
+    # "!" permanently and made every later tap compute 4 unharvested gold, so the
+    # tap sent bankGold again and returned before any window could open: a loop
+    # that a fresh status alone could not break.
+    remaining = render.gold_remaining_ms(sess.city)
     return [("bankGoldResponse", render.ok()),
-            ("goldBankedEventNotification", {"remainingTime": 0, "bankedGold": banked}),
-            ("goldTimerUpdatedEventNotification", {"remainingTime": 0})] + _after_change(sess)
+            ("goldBankedEventNotification", {"remainingTime": remaining, "bankedGold": banked}),
+            ("goldTimerUpdatedEventNotification", {"remainingTime": remaining})] + _after_change(sess)
 
 
 # ---------------------------------------------------------------- items/workers
