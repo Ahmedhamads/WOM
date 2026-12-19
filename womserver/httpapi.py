@@ -74,13 +74,46 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m22").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m23").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
-# We serve none of it, so every request 404s. With the prefix left out of
-# oparams the client falls back to the assets bundled in the APK, which is what
-# the offline build used. /admin/assets?off=1 flips it without a restart.
-REMOTE_ASSETS = os.environ.get("WOM_REMOTE_ASSETS", "1").strip() not in ("0", "no", "false", "")
+# We serve none of it. The client answers a 404 for an asset it needs by asking
+# again, about ten times a second and forever, which stalls whatever was loading
+# it - so the safe default is to advertise no prefix at all and let the client
+# use the art bundled in the APK, exactly as the offline build did.
+# Persisted in data/server-settings.json; /admin/assets flips it.
+SETTINGS_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "server-settings.json")
+
+
+def _load_settings():
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_settings(values):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        tmp = SETTINGS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(values, fh, indent=1, sort_keys=True)
+        os.replace(tmp, SETTINGS_PATH)
+        return True
+    except OSError:
+        log.exception("could not save %s", SETTINGS_PATH)
+        return False
+
+
+_SETTINGS = _load_settings()
+_env_assets = os.environ.get("WOM_REMOTE_ASSETS")
+if _env_assets is None:
+    REMOTE_ASSETS = bool(_SETTINGS.get("remote_assets", False))
+else:
+    REMOTE_ASSETS = _env_assets.strip() not in ("0", "no", "false", "")
+# every /audio/ path asked for, so a retry loop is visible in one look
+ASSET_HITS = collections.Counter()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -311,6 +344,9 @@ def make_handler(public_host, tcp_port):
             if path.startswith("/diag/city"):
                 self._diag_city()
                 return
+            if path.startswith("/diag/assets"):
+                self._diag_assets()
+                return
             if path.startswith("/diag/status"):
                 self._diag_status()
                 return
@@ -505,6 +541,27 @@ def make_handler(public_host, tcp_port):
             })
             self._note = "diag city player=%s unfinished=%d" % (pid, len(unfinished))
 
+        def _diag_assets(self):
+            """What the client has been asking for under /audio/, and the switch.
+
+            /diag/assets
+            A path with a count in the hundreds is the client retrying an asset
+            we do not have; that loop is what stalls its city load.
+            """
+            top = ASSET_HITS.most_common(12)
+            self._status = 200
+            self._size = self._json({
+                "ok": True,
+                "build": BUILD,
+                "remote_assets_advertised": REMOTE_ASSETS,
+                "audio_mode": AUDIO_MODE,
+                "total_asset_requests": sum(ASSET_HITS.values()),
+                "paths": [{"path": k, "count": v} for k, v in top],
+                "note": ("with remote_assets_advertised false the client uses the art "
+                         "inside the APK and never asks us for any of this"),
+            })
+            self._note = "diag assets"
+
         def _diag_status(self):
             """Exactly the statusNotification payload for one player.
 
@@ -652,10 +709,15 @@ def make_handler(public_host, tcp_port):
                 REMOTE_ASSETS = False
             elif off in ("0", "no", "false", "off"):
                 REMOTE_ASSETS = True
-            log.info("remote assets %s", "off" if not REMOTE_ASSETS else "on")
+            settings = _load_settings()
+            settings["remote_assets"] = bool(REMOTE_ASSETS)
+            saved = _save_settings(settings)
+            log.info("remote assets %s (saved: %s)", "on" if REMOTE_ASSETS else "off", saved)
             self._status = 200
             self._size = self._json({"ok": True, "remote_assets": REMOTE_ASSETS,
-                                     "note": "reload the game so it asks for the bootstrap again"})
+                                     "saved": saved,
+                                     "note": ("reload the game so it asks for the bootstrap "
+                                              "again; this setting survives a restart")})
             self._note = "admin assets off=%s" % off
 
         def _asset_prefix(self, host):
@@ -955,6 +1017,10 @@ def make_handler(public_host, tcp_port):
             # buster, so look for the plain name in any audio format we can serve.
             rel = path[len("/audio/"):].replace("..", "").split("?")[0]
             name = re.sub(r"\.cache\d+$", "", rel)
+            ASSET_HITS[name] += 1
+            hits = ASSET_HITS[name]
+            if hits <= 3 or hits % 50 == 0:
+                log.info("asset request %s (x%d)", name[:60], hits)
             for candidate in (rel, name, name + ".mp3", name + ".ogg", name + ".wav"):
                 full = os.path.join(ASSET_DIR, candidate)
                 if os.path.isfile(full):
