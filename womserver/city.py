@@ -160,6 +160,9 @@ def produce(city, ts=None):
     elapsed_ms = ts - last
     city["prod_ms"] = ts
     if elapsed_ms <= 0:
+        # still stamp the City Center: gold_ms is how a live city document shows
+        # that this build's production path has run at all
+        _accrue_center_gold(city, 0.0)
         return {}
     hours = elapsed_ms / 3_600_000.0
     gained = {}
@@ -206,6 +209,9 @@ def _accrue_center_gold(city, hours):
     amount, period_hours, capacity = domain.gold_center(int(center.get("l", 1)))
     multiplier = _gold_multiplier()
     stock = float(city.get("gold_stock", 0) or 0)
+    # gold_ms is the marker that this ran: a city document whose gold_ms is still
+    # null has never been through a tick of the new build
+    city["gold_ms"] = now_ms()
     if stock >= capacity:
         city["gold_stock"] = capacity
         return 0

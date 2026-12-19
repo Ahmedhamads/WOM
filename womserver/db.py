@@ -854,6 +854,12 @@ def load_city(player_id):
 
 
 def save_city(player_id, city):
+    """Write the city document, which is the only place gold really lives.
+
+    players.gold is a mirror kept in step here so a manual SELECT shows the same
+    number. Nothing in the game reads it: editing that column by hand changes
+    nothing, which is why /admin/gold exists.
+    """
     c = _conn()
     data = json.dumps(city)
     ts = int(time.time())
@@ -861,7 +867,31 @@ def save_city(player_id, city):
     if not cur.rowcount:
         c.execute("INSERT INTO cities (player_id, data, updated_at) VALUES (?,?,?)",
                   (player_id, data, ts))
+    try:
+        c.execute("UPDATE players SET gold=? WHERE id=?", (int(city.get("gold", 0) or 0), int(player_id)))
+    except Exception:
+        pass
     c.commit()
+
+
+def mirror_gold(player_id):
+    """The players.gold mirror, for /diag/gold. Not the real value."""
+    c = _conn()
+    row = c.execute("SELECT gold FROM players WHERE id=?", (int(player_id),)).fetchone()
+    return None if not row else int(row["gold"])
+
+
+def set_gold(player_id, value=None, delta=None):
+    """Change a player's gold in the authoritative place and return the new total."""
+    city = load_city(int(player_id))
+    current = int(city.get("gold", 0) or 0)
+    if delta is not None:
+        new = max(0, current + int(delta))
+    else:
+        new = max(0, int(value or 0))
+    city["gold"] = new
+    save_city(int(player_id), city)
+    return new
 
 
 def refresh_online_city(player_id):

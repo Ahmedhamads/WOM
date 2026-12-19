@@ -110,6 +110,33 @@ newer build needs, and then runs a write/read/delete self-test.
 `GET /diag` returns `db: {backend, target, selftest, tables, players, size_bytes,
 server_version}` so the state can be checked from a browser.
 
+### Where a player's gold actually lives
+
+Gold is inside the city document: `cities.data` -> `{"gold": ...}`. That is the only
+value the game reads and writes. `players.gold` is a mirror the server keeps in step
+on every save, so a manual `SELECT` shows the same number, but **nothing reads it**:
+editing that column by hand changes nothing in the game, and the next save overwrites
+your edit. The same is true of anything else in `players` that looks like game state.
+
+To change gold the way the game will see it, use the admin endpoint instead of SQL:
+
+    POST /admin/gold   player=1&amount=500     # add 500
+    POST /admin/gold   player=1&set=10000      # set exactly
+
+It writes the city document, keeps the mirror in step, and pushes the new total to the
+player's live session, so the number on screen moves at once. `/admin/gift` does the
+same thing and also sends the "your friend sent you gold" popup. Both are limited to
+localhost unless `WOM_ADMIN_KEY` is set, and then they need `&key=...`.
+
+`GET /diag/gold?player=1` shows the authoritative `gold`, the City Center's
+`gold_stock` (waiting to be collected), `gold_frac_center`, `gold_ms` (null until this
+build has ticked that city once), and `players_table_gold` (the mirror) side by side.
+
+Gold over time comes from the City Center: one piece every
+`gold_production_periods_in_hours[level]` hours (3h at level 1) up to `gold_capacity`
+(4), then the player collects it. Set `WOM_GOLD_MULTIPLIER=100` to make that a hundred
+times faster for testing; the default is the game's own rate.
+
 ## Test without a device
 
 ```bash
