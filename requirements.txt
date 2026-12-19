@@ -1,5 +1,5 @@
 fastapi>=0.110
 uvicorn>=0.27
 # Only needed when DATABASE_URL points at a managed database:
-# PyMySQL>=1.1          # mysql://
+PyMySQL>=1.1          # mysql://
 # pg8000>=1.30          # postgresql://

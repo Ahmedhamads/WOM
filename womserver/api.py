@@ -1,5 +1,6 @@
 """FastAPI HTTP side: bootstrap, registration, /ab/mobile/*, assets, health.
 
+
 Same contracts as httpapi.py (which stays as the stdlib fallback), but on
 FastAPI so the whole server is one ASGI app plus the TCP game server.
 """
