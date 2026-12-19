@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m25").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m27").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -84,6 +84,14 @@ BUILD = (os.environ.get("WOM_BUILD") or "m25").strip()
 # use the art bundled in the APK, exactly as the offline build did.
 # Persisted in data/server-settings.json; /admin/assets flips it.
 SETTINGS_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "server-settings.json")
+
+
+def _experience_for_level(level):
+    """The client's own level table (ExperienceUtil.calculateExperienceOfLevel)."""
+    level = int(level)
+    if level >= 5:
+        return 7500.0 * (1.4 ** (level - 5))
+    return {4: 5000.0, 3: 3500.0, 2: 900.0}.get(level, 0.0)
 
 
 def _load_settings():
@@ -108,7 +116,7 @@ def _save_settings(values):
 
 
 _SETTINGS = _load_settings()
-ASSET_FALLBACK = os.environ.get("WOM_ASSET_FALLBACK") or _SETTINGS.get("asset_fallback", "png")
+ASSET_FALLBACK = os.environ.get("WOM_ASSET_FALLBACK") or _SETTINGS.get("asset_fallback", "swf")
 _env_assets = os.environ.get("WOM_REMOTE_ASSETS")
 if _env_assets is None:
     REMOTE_ASSETS = bool(_SETTINGS.get("remote_assets", False))
@@ -132,6 +140,24 @@ def _png(width, height, rgba=(0, 0, 0, 0)):
 
 
 PLACEHOLDER_PNG = _png(2, 2)
+
+
+def _minimal_swf():
+    """A valid 1-frame SWF, 25 bytes.
+
+    The client's remote-asset loader wants a display object, not an image: a real
+    PNG at 200 still made it ask again, which is what an unparseable answer looks
+    like from the outside. This is the smallest thing that is a SWF.
+    """
+    bits = "01111" + "0" * 60
+    bits += "0" * ((8 - len(bits) % 8) % 8)
+    rect = bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
+    body = (rect + struct.pack("<H", 0x000C) + struct.pack("<H", 1)
+            + struct.pack("<H", 0x0001) + struct.pack("<H", 0x0000))
+    return b"FWS" + bytes([6]) + struct.pack("<I", 8 + len(body)) + body
+
+
+PLACEHOLDER_SWF = _minimal_swf()
 SILENT_WAV = (b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
               + b"data" + struct.pack("<I", 0))
 
@@ -420,6 +446,9 @@ def make_handler(public_host, tcp_port):
             if path == "/admin/gold":
                 self._admin_gold(form)
                 return
+            if path.startswith("/admin/level"):
+                self._admin_level()
+                return
 
             if path == "/account/register":
                 self._register(form)
@@ -433,6 +462,61 @@ def make_handler(public_host, tcp_port):
             self._note = "not found"
             self._status = 404
             self._size = self._json({"ok": False, "error": "not found"}, 404)
+
+        def _admin_level(self):
+            """Put a player at a given level, the way the client measures it.
+
+            GET /admin/level?player=1&level=9
+            The client derives the level from experiencePoints with
+            ExperienceUtil.calculateLevelOfExperience: 0/900/3500/5000 for
+            levels 1-4, then 7500 * 1.4^(level-5). Attack targets are gated on
+            that number, so this is the switch that opens them.
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            if not self._admin_ok():
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "admin key required"}, 403)
+                return
+            try:
+                pid = int((qs.get("player") or ["1"])[0])
+                level = int((qs.get("level") or ["9"])[0])
+            except (TypeError, ValueError):
+                self._status = 400
+                self._size = self._json({"ok": False, "error": "player and level must be numbers"}, 400)
+                return
+            level = max(1, min(60, level))
+            experience = int(_experience_for_level(level))
+            try:
+                db.get_or_create_player(pid)
+                city = db.load_city(pid)
+                city["experience"] = experience
+                db.save_city(pid, city)
+            except Exception as exc:
+                self._status = 500
+                self._size = self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                return
+            # an online session holds its own copy of the city and would write
+            # the old experience back on its next save, so the change goes into
+            # that copy too and the client is told the new number at once
+            pushed = False
+            try:
+                from .tcp import ONLINE
+                sess = ONLINE.get(pid)
+                if sess is not None and getattr(sess, "city", None) is not None:
+                    sess.city["experience"] = experience
+                    sess.send("experiencePointsChangedEventNotification", 1,
+                              {"experiencePoints": experience})
+                    pushed = True
+            except Exception:
+                log.exception("could not push the new experience to player %s", pid)
+            log.info("admin: player %s set to level %s (%s experience)%s",
+                     pid, level, experience, " (pushed live)" if pushed else "")
+            self._status = 200
+            self._size = self._json({"ok": True, "player": pid, "level": level,
+                                     "experience": experience, "pushed": pushed,
+                                     "note": "the client reads the level from experiencePoints; "
+                                             "if pushed is false, reload the game"})
+            self._note = "admin level player=%s level=%s" % (pid, level)
 
         def _diag_gold(self):
             """Everything about one player's gold, so nobody has to paste a city row.
@@ -754,7 +838,7 @@ def make_handler(public_host, tcp_port):
             settings["remote_assets"] = bool(REMOTE_ASSETS)
             mode = (qs.get("mode") or [""])[0].strip().lower()
             global ASSET_FALLBACK
-            if mode in ("png", "wav", "404"):
+            if mode in ("swf", "png", "wav", "404"):
                 ASSET_FALLBACK = mode
                 settings["asset_fallback"] = mode
             saved = _save_settings(settings)
@@ -1084,6 +1168,18 @@ def make_handler(public_host, tcp_port):
             # forever, which stalls whatever was waiting for it, so the default
             # answer is a real decodable placeholder with a 200.
             lower = name.lower()
+            is_sound = (any(h in lower for h in SOUND_HINTS)
+                        and not any(h in lower for h in IMAGE_HINTS))
+            if ASSET_FALLBACK == "swf" and not is_sound:
+                self._status = 200
+                self._size = self._send(200, PLACEHOLDER_SWF, "application/x-shockwave-flash")
+                self._note = "placeholder swf: %s" % name[:40]
+                return
+            if ASSET_FALLBACK in ("swf", "png") and is_sound:
+                self._status = 200
+                self._size = self._send(200, SILENT_WAV, "audio/wav")
+                self._note = "placeholder sound: %s" % name[:40]
+                return
             if ASSET_FALLBACK == "png":
                 if any(h in lower for h in SOUND_HINTS) and not any(h in lower for h in IMAGE_HINTS):
                     self._status = 200

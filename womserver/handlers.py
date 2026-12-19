@@ -693,7 +693,12 @@ def set_avatar(sess, content):
     avatar_id = content.get("avatarId", content.get("id"))
     if avatar_id is not None:
         sess.city["avatar_id"] = int(avatar_id)
-    return [("setAvatarResponse", render.ok())]
+    # The client builds its avatar string from these two fields and then, in the
+    # same command, opens the chat socket. Sending them keeps the name right and
+    # lets the chat connection start when the naming flow runs.
+    return [("setAvatarResponse", render.ok(
+        avatarId=int(sess.city.get("avatar_id", 0) or 0),
+        name=sess.player.get("name") or "Player"))]
 
 
 @handler("buyUnits")

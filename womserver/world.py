@@ -254,6 +254,7 @@ def tick(city: dict, ts_ms=None, completed=None) -> dict:
     done = cityrules.complete_jobs(city)
     if completed is not None:
         completed.extend(done)
+    cityrules.repair_incomplete(city)
     cityrules.complete_unit_jobs(city)
     cityrules.produce(city, ts)
     city["prod_ms"] = ts

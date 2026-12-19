@@ -185,6 +185,13 @@ def _finish_now_gold_cost(job):
 
 @handler("activateBuilding")
 def activate_building(sess, content):
+    """FINISH in the "finish your building" window.
+
+    The client sends this with just an instanceId, or with byGold when the
+    player pays. Either way the construction job behind the building has to be
+    finished here: leaving it in construction_jobs keeps the building drawn as a
+    construction site with a timer that never ends, and leaves the level at 0.
+    """
     content = content or {}
     inst = int(content.get("instanceId", 0) or 0)
     b = cityrules.find_building(sess.city, inst)
@@ -195,15 +202,28 @@ def activate_building(sess, content):
         if int(j.get("instanceId", 0)) == inst:
             job = j
             break
-    if content.get("byGold") and job is not None:
-        price = _finish_now_gold_cost(job)
-        if int(sess.city.get("gold", 0) or 0) < price:
-            return _no("activateBuilding", "Not enough gold")
-        sess.city["gold"] = int(sess.city.get("gold", 0) or 0) - price
+    finished = []
+    if job is not None:
+        if content.get("byGold"):
+            price = _finish_now_gold_cost(job)
+            if int(sess.city.get("gold", 0) or 0) < price:
+                return _no("activateBuilding", "Not enough gold")
+            sess.city["gold"] = int(sess.city.get("gold", 0) or 0) - price
         job["finish_at_ms"] = 0
-        cityrules.complete_jobs(sess.city)
-    b["c"] = True
-    return _ok("activateBuilding", sess=sess)
+        finished = cityrules.complete_jobs(sess.city)
+        log.info("finish now: player %s instance %s (byGold=%s)",
+                 sess.player_id, inst, bool(content.get("byGold")))
+    if not b.get("c"):
+        # nothing was being built: the building simply stands from here
+        if int(b.get("l", 0) or 0) < 1:
+            b["l"] = 1
+            b["h"] = cityrules.domain.health_for(int(b.get("y", 0)), 1)
+        b["c"] = True
+    out = [("activateBuildingResponse", render.ok())]
+    if finished:
+        from . import handlers as _handlers
+        out = _handlers._job_finished_messages(sess, finished) + out
+    return out + _after_change(sess)
 
 
 @handler("applyCityPlan")

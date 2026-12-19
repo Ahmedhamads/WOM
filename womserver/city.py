@@ -333,6 +333,39 @@ def cancel_unit_job(city, instance_id=None, unit_id=None):
     return 1, "Nothing is being trained there"
 
 
+def repair_incomplete(city):
+    """Only a building with a running job may be flagged incomplete.
+
+    The client draws the finish marker and routes a tap through its incomplete
+    path whenever a building says c:false. That path assumes the building type
+    has part requirements, so a stale flag makes the tap throw before any
+    window opens. A building with no job is complete, whatever the save says.
+    """
+    active = set()
+    for j in city.get("construction_jobs") or []:
+        try:
+            active.add(int(j.get("instanceId", -1)))
+        except (TypeError, ValueError):
+            pass
+    changed = 0
+    for b in city.get("buildings", []) or []:
+        try:
+            inst = int(b.get("i", -1))
+        except (TypeError, ValueError):
+            continue
+        if b.get("c") or inst in active:
+            continue
+        b["c"] = True
+        if int(b.get("l", 0) or 0) < 1:
+            b["l"] = 1
+        if not b.get("h"):
+            b["h"] = domain.health_for(int(b.get("y", 0)), int(b.get("l", 1)))
+        changed += 1
+    if changed:
+        log.info("repaired %d building(s) left flagged incomplete with no job", changed)
+    return changed
+
+
 def complete_jobs(city):
     """Finish any construction/upgrade whose timer has run out."""
     ts = now_ms()

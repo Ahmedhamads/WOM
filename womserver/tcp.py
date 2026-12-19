@@ -8,7 +8,7 @@ import logging
 from . import anticheat, db
 from .cipher import server_cipher
 from .framing import FrameDecoder, KEEPALIVE_IN, KEEPALIVE_OUT, encode_frame
-from .handlers import dispatch, _change_messages
+from .handlers import dispatch, _change_messages, _job_finished_messages
 from .world import tick
 
 from .registry import CHAT_ONLINE, ONLINE
@@ -150,6 +150,34 @@ class GameServer:
         async with self._server:
             await self._server.serve_forever()
 
+    def _tick_idle(self, sess):
+        """Advance a city while its player is just sitting in the game.
+
+        The client never asks for status on its own: it sends a keepalive every
+        few seconds and redraws only what we push. Without a tick here a
+        construction job that runs out while the player watches the window
+        stays unfinished until their next action, so the building keeps drawing
+        as a construction site.
+        """
+        if sess.player_id is None or sess.city is None:
+            return
+        finished = []
+        try:
+            tick(sess.city, completed=finished)
+        except Exception:
+            log.exception("idle tick failed for player %s", sess.player_id)
+            return
+        if not finished:
+            return
+        try:
+            for msg_type, payload in _job_finished_messages(sess, finished):
+                sess.send(msg_type, 1, payload)
+            for msg_type, payload in _change_messages(sess):
+                sess.send(msg_type, 1, payload)
+        except Exception:
+            log.exception("could not push idle tick result to player %s", sess.player_id)
+        sess.save()
+
     async def _client(self, reader, writer):
         peer = writer.get_extra_info("peername")
         sess = Session(writer)
@@ -162,6 +190,7 @@ class GameServer:
                 for text in sess.decoder.feed(data):
                     if text == KEEPALIVE_OUT:
                         sess.send_keepalive()
+                        self._tick_idle(sess)
                         continue
                     try:
                         msg = json.loads(text)
