@@ -511,6 +511,24 @@ def init_db():
             kind TEXT NOT NULL,
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS device_logins (
+            device VARCHAR(128) PRIMARY KEY,
+            player_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            secret VARCHAR(64) PRIMARY KEY,
+            player_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gold_gifts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_player INTEGER,
+            to_player INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            notified INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS fb_accounts (
             fbid VARCHAR(64) PRIMARY KEY,
             player_id INTEGER,
@@ -671,6 +689,115 @@ def check_password(email, password):
         return None
     p = c.execute("SELECT id FROM players WHERE account_id=?", (row["id"],)).fetchone()
     return p["id"] if p else None
+
+
+SESSION_TTL = 12 * 3600
+DEVICE_LOGIN_TTL = 1800
+
+
+def bind_device_login(device, player_id):
+    """Remember that this handset just signed into an account.
+
+    The client's own login screen only knows how to start the guest handshake
+    after a successful sign in, so the server carries the account across: the
+    next handshake from this device lands in that account instead of a new guest.
+    """
+    device = (device or "").strip()
+    if not device:
+        return False
+    c = _conn()
+    c.execute("REPLACE INTO device_logins (device, player_id, created_at) VALUES (?,?,?)",
+              (device, int(player_id), int(time.time())))
+    c.commit()
+    return True
+
+
+def take_device_login(device):
+    """The account this device signed into recently, consumed once."""
+    device = (device or "").strip()
+    if not device:
+        return None
+    c = _conn()
+    row = c.execute("SELECT player_id, created_at FROM device_logins WHERE device=?",
+                    (device,)).fetchone()
+    if not row:
+        return None
+    c.execute("DELETE FROM device_logins WHERE device=?", (device,))
+    c.commit()
+    if int(time.time()) - int(row["created_at"]) > DEVICE_LOGIN_TTL:
+        return None
+    return int(row["player_id"])
+
+
+def new_session(player_id):
+    """The secret the client echoes back on the game socket.
+
+    The HTTP authenticate reply carries it in `sig`; the client sends that value
+    in its TCP authenticate, which binds the socket to the player the token
+    belonged to instead of trusting whatever id the client names.
+    """
+    c = _conn()
+    secret = secrets.token_hex(16)
+    c.execute("INSERT INTO sessions (secret, player_id, created_at) VALUES (?,?,?)",
+              (secret, int(player_id), int(time.time())))
+    c.commit()
+    return secret
+
+
+def session_player(secret):
+    secret = (secret or "").strip()
+    if not secret:
+        return None
+    c = _conn()
+    row = c.execute("SELECT player_id, created_at FROM sessions WHERE secret=?",
+                    (secret,)).fetchone()
+    if not row:
+        return None
+    if int(time.time()) - int(row["created_at"]) > SESSION_TTL:
+        return None
+    return int(row["player_id"])
+
+
+def add_gold_gift(from_player, to_player, amount):
+    """Credit gold to a player and remember the gift so the client can thank the sender.
+
+    The client has no send-gift request: gifts are a server-side event. The gold
+    is credited at once and the gift row is what the status push reports, so the
+    recipient sees the thanks popup and the new total together.
+    """
+    amount = int(amount)
+    if amount <= 0:
+        raise ValueError("gift amount must be positive")
+    c = _conn()
+    if not c.execute("SELECT 1 FROM players WHERE id=?", (int(to_player),)).fetchone():
+        raise ValueError("no such player: %s" % to_player)
+    cur = c.execute("INSERT INTO gold_gifts (from_player, to_player, amount, notified, created_at) "
+                    "VALUES (?,?,?,0,?)",
+                    (int(from_player) if from_player else None, int(to_player), amount,
+                     int(time.time())))
+    c.commit()
+    # gold lives in the city document (render reads city["gold"]), not on the player
+    city = load_city(int(to_player))
+    city["gold"] = int(city.get("gold", 0) or 0) + amount
+    save_city(int(to_player), city)
+    return cur.lastrowid
+
+
+def unclaimed_gold_gifts(player_id):
+    """Gifts this player has not been shown yet, newest last."""
+    c = _conn()
+    return [dict(r) for r in c.execute(
+        "SELECT * FROM gold_gifts WHERE to_player=? AND notified=0 ORDER BY id",
+        (int(player_id),)).fetchall()]
+
+
+def mark_gold_gifts_notified(ids):
+    if not ids:
+        return
+    c = _conn()
+    c.execute("UPDATE gold_gifts SET notified=1 WHERE id IN (%s)" % ",".join("?" * len(ids)),
+              tuple(int(i) for i in ids))
+    c.commit()
 
 
 def new_player_id():

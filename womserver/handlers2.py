@@ -98,12 +98,31 @@ def remove_queued_hires(sess, content):
 
 
 # ---------------------------------------------------------------- city
+def _finish_now_gold_cost(job):
+    """Gold for finishing a job right away: one per remaining minute, at least one."""
+    left_ms = max(0, int(job.get("finish_at_ms", 0)) - cityrules.now_ms())
+    return max(1, int((left_ms + 59999) // 60000))
+
+
 @handler("activateBuilding")
 def activate_building(sess, content):
-    inst = int((content or {}).get("instanceId", 0) or 0)
+    content = content or {}
+    inst = int(content.get("instanceId", 0) or 0)
     b = cityrules.find_building(sess.city, inst)
     if b is None:
         return _no("activateBuilding", "Unknown building")
+    job = None
+    for j in sess.city.get("construction_jobs") or []:
+        if int(j.get("instanceId", 0)) == inst:
+            job = j
+            break
+    if content.get("byGold") and job is not None:
+        price = _finish_now_gold_cost(job)
+        if int(sess.city.get("gold", 0) or 0) < price:
+            return _no("activateBuilding", "Not enough gold")
+        sess.city["gold"] = int(sess.city.get("gold", 0) or 0) - price
+        job["finish_at_ms"] = 0
+        cityrules.complete_jobs(sess.city)
     b["c"] = True
     return _ok("activateBuilding", sess=sess)
 
