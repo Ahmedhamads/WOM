@@ -864,6 +864,27 @@ def save_city(player_id, city):
     c.commit()
 
 
+def refresh_online_city(player_id):
+    """Reload a connected player's copy of their city after another writer saved it.
+
+    Gifts, attacks and payouts write the target's city straight to the database.
+    If that player is connected, their session holds the older copy and would
+    write it back on the next request, so the change has to reach the live copy.
+    Returns the session, or None when the player is not connected.
+    """
+    from .registry import ONLINE
+    sess = ONLINE.get(int(player_id))
+    if sess is None:
+        return None
+    try:
+        sess.city = load_city(int(player_id))
+        if hasattr(sess, "last_saved_gold"):
+            sess.last_saved_gold = int(sess.city.get("gold", 0) or 0)
+    except Exception:
+        return None
+    return sess
+
+
 def touch(player_id):
     c = _conn()
     c.execute("UPDATE players SET last_seen=? WHERE id=?", (int(time.time()), player_id))
