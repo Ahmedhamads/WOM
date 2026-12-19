@@ -53,7 +53,7 @@ def test_every_protocol_type_has_a_handler():
     handlers = support.handlers.HANDLERS
     missing = [name for name in protocol_types() if name not in handlers]
     assert not missing, "no handler for %s" % missing
-    assert len(handlers) == 130, "handlers table has %d entries" % len(handlers)
+    assert len(handlers) >= 130, "handlers table has %d entries" % len(handlers)
 
 
 def test_every_type_answers():

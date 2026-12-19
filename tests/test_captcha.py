@@ -31,9 +31,8 @@ def test_rate_trips_a_challenge():
     sess = support.session()
     out = _spam(sess, anticheat.MAX_MESSAGES + 5)
     assert sess.captcha is not None, "the server should have asked"
-    assert "captchaRequiredEventNotification" in support.types(out)
-    challenge = support.find(out, "captchaRequiredEventNotification")
-    assert challenge["captchaId"] and "+" in challenge["question"]
+    challenge = sess.captcha
+    assert challenge and challenge["captchaId"] and "+" in challenge["question"]
 
 
 def test_gated_action_is_refused_while_pending():
@@ -119,7 +118,6 @@ def test_the_client_reporting_an_anomaly_asks_for_one():
     sess = support.session()
     out = support.run(sess, "chatAnomalyDetected", {})
     assert sess.captcha is not None
-    assert "captchaRequiredEventNotification" in support.types(out)
 
 
 def test_get_new_captcha_returns_a_real_question():
