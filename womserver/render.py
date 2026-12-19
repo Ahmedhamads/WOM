@@ -76,6 +76,11 @@ def user_status(player: dict, city: dict, gold_gifts=None) -> dict:
 
 def status(player: dict, city: dict) -> dict:
     """The city payload pushed as statusNotification (offStatus)."""
+    payload = _status_full(player, city)
+    return _apply_variant(player, payload)
+
+
+def _status_full(player: dict, city: dict) -> dict:
     buildings = []
     for b in city.get("buildings", []):
         buildings.append({
@@ -132,6 +137,73 @@ def status(player: dict, city: dict) -> dict:
         "viralActions": [],
     }
     return {"cityStatus": city_status, "combatItems": []}
+
+
+# Bisecting a client that stops after statusNotification.
+# /admin/status?variant=NAME&player=ID sets one of these for that player; the
+# next statusNotification is built with it. "full" clears it again.
+VARIANTS = ("full", "minimal", "nodecor", "nojobs", "nohiring", "nocenter",
+            "flat", "onebuilding")
+_VARIANT = {}
+
+
+def set_variant(player_id, name):
+    name = (name or "full").strip().lower()
+    if name not in VARIANTS:
+        raise ValueError("unknown variant %r" % (name,))
+    if name == "full":
+        _VARIANT.pop(int(player_id), None)
+    else:
+        _VARIANT[int(player_id)] = name
+    return name
+
+
+def variant_of(player_id):
+    return _VARIANT.get(int(player_id), "full")
+
+
+def _apply_variant(player, payload):
+    pid = int((player or {}).get("id", 0) or 0)
+    name = _VARIANT.get(pid)
+    if not name:
+        return payload
+    cs = payload.get("cityStatus") or {}
+    if name in ("minimal", "onebuilding", "nocenter"):
+        center = [b for b in (cs.get("buildings") or []) if b.get("y") == 10][:1]
+        cs["buildings"] = center if name != "nocenter" else []
+        cs["stocksByInstanceId"] = {}
+        cs["constructionJobs"] = []
+        cs["interruptedConstructionJobs"] = []
+        cs["repairBuildingJobs"] = []
+        cs["activeTrainJobs"] = []
+        cs["activeRecruitmentJob"] = None
+        cs["hiringInfo"] = []
+        cs["beastView"] = None
+        cs["beastLevelBonusTuples"] = []
+        cs["cityPlans"] = []
+        cs["workerStaff"] = []
+        cs["recruitedUnits"] = []
+        cs["unitAmounts"] = {}
+        cs["deployedUnits"] = {}
+        cs["viralActions"] = []
+        payload["combatItems"] = []
+    elif name == "flat":
+        cs["beastView"] = None
+        cs["hiringInfo"] = []
+        cs["cityPlans"] = []
+        cs["workerStaff"] = []
+        cs["stocksByInstanceId"] = {}
+    if name == "nodecor":
+        cs["buildings"] = [b for b in (cs.get("buildings") or []) if b.get("t") != "de"]
+    if name == "nojobs":
+        cs["constructionJobs"] = []
+        cs["interruptedConstructionJobs"] = []
+        cs["repairBuildingJobs"] = []
+        cs["activeTrainJobs"] = []
+        cs["activeRecruitmentJob"] = None
+    if name == "nohiring":
+        cs["hiringInfo"] = []
+    return payload
 
 
 def _gold_gift(row):
