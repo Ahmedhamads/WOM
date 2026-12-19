@@ -74,7 +74,13 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m20").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m22").strip()
+
+# Remote assets: the client asks the server for art and sound under this prefix.
+# We serve none of it, so every request 404s. With the prefix left out of
+# oparams the client falls back to the assets bundled in the APK, which is what
+# the offline build used. /admin/assets?off=1 flips it without a restart.
+REMOTE_ASSETS = os.environ.get("WOM_REMOTE_ASSETS", "1").strip() not in ("0", "no", "false", "")
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -310,6 +316,9 @@ def make_handler(public_host, tcp_port):
                 return
             if path.startswith("/admin/status"):
                 self._admin_status()
+                return
+            if path.startswith("/admin/assets"):
+                self._admin_assets()
                 return
             if path.startswith("/diag"):
                 if "ui" in path or "btn=" in (self.path or ""):
@@ -611,16 +620,57 @@ def make_handler(public_host, tcp_port):
                     "gameid": gameid,
                     "name": player.get("name"),
                     "disabletutorials": True,
-                    "oparams": base64.b64encode(json.dumps(
-                        {"raup": self._asset_prefix(host)}).encode()).decode(),
+                    "oparams": self._oparams(host),
                 })
                 return
             self._status = 400
             self._size = self._json({"ok": False, "error": "unknown action %r" % action}, 400)
 
+        def _oparams(self, host):
+            """The client-side options blob. raup is the remote asset prefix."""
+            global REMOTE_ASSETS
+            opts = {}
+            if REMOTE_ASSETS:
+                opts["raup"] = self._asset_prefix(host)
+            self._note = "oparams: raup %s" % ("on" if REMOTE_ASSETS else "off")
+            return base64.b64encode(json.dumps(opts).encode()).decode()
+
+        def _admin_assets(self):
+            """Turn the remote-asset prefix on or off.
+
+            /admin/assets?off=1  - client uses the assets inside the APK
+            /admin/assets?off=0  - client asks the server (which has none)
+            """
+            global REMOTE_ASSETS
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            if not self._admin_ok():
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "admin key required"}, 403)
+                return
+            off = (qs.get("off") or [""])[0].strip().lower()
+            if off in ("1", "yes", "true", "on"):
+                REMOTE_ASSETS = False
+            elif off in ("0", "no", "false", "off"):
+                REMOTE_ASSETS = True
+            log.info("remote assets %s", "off" if not REMOTE_ASSETS else "on")
+            self._status = 200
+            self._size = self._json({"ok": True, "remote_assets": REMOTE_ASSETS,
+                                     "note": "reload the game so it asks for the bootstrap again"})
+            self._note = "admin assets off=%s" % off
+
         def _asset_prefix(self, host):
-            http_port = self.server.server_address[1]
-            return "http://%s:%s/audio/" % (host, http_port)
+            # the port the phone actually reached us on, not the internal one: the
+            # internal port is not exposed, so anything pointing at it just hangs
+            port = None
+            host_header = self.headers.get("Host") if self.headers else None
+            if host_header and ":" in host_header:
+                try:
+                    port = int(host_header.rsplit(":", 1)[1])
+                except (TypeError, ValueError):
+                    port = None
+            if not port:
+                port = int(tcp_port)
+            return "http://%s:%s/audio/" % (host, port)
 
         def _mobile(self, action, form):
             """The /ab/mobile/* calls. Envelope is {"success":true,"data":{...}}."""
@@ -700,8 +750,7 @@ def make_handler(public_host, tcp_port):
                     "cid": "1",
                     "disabletutorials": True,
                     "token": token,
-                    "oparams": base64.b64encode(json.dumps(
-                        {"raup": self._asset_prefix(host)}).encode()).decode(),
+                    "oparams": self._oparams(host),
                 }})
                 return
 
