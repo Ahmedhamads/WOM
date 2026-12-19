@@ -74,13 +74,25 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m13").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m16").strip()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
 LANG_FORMAT = (os.environ.get("WOM_LANG_FORMAT") or "text").lower()
 
 RECENT = collections.deque(maxlen=60)
+
+
+def _redact(path):
+    """Never keep a credential that arrived in the query string.
+
+    The admin key can be sent as a header (preferred) or as a key field for
+    convenience; if it does arrive in the URL it must not reach the log file or
+    the recent-request list that /diag shows.
+    """
+    if not path:
+        return path
+    return re.sub(r"(?i)(key=)[^&]*", r"\1***", path)
 _LANG_CACHE = {}
 
 DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, socket.timeout)
@@ -147,6 +159,36 @@ def make_handler(public_host, tcp_port):
             except Exception:
                 return "-"
 
+        def _admin_ok(self, form=None):
+            """Is this caller allowed to use the privileged routes?
+
+            With WOM_ADMIN_KEY set the key is required, from the X-Admin-Key
+            header or a key field. Without it, only a genuine loopback caller is
+            allowed, and only when no forwarding header says the request came
+            through a proxy: through a proxy the peer address is the proxy's, so
+            a loopback peer with X-Forwarded-For is really a remote caller.
+            """
+            key = (os.environ.get("WOM_ADMIN_KEY") or "").strip()
+            if key:
+                given = ""
+                try:
+                    given = (self.headers.get("X-Admin-Key") or "").strip()
+                except Exception:
+                    given = ""
+                if not given:
+                    given = str((form or {}).get("key") or "").strip()
+                if not given and "?" in (self.path or ""):
+                    given = str((parse_qs(self.path.split("?", 1)[1]).get("key") or [""])[0]).strip()
+                return bool(given) and hmac.compare_digest(given, key)
+            forwarded = ""
+            try:
+                forwarded = " ".join(
+                    (self.headers.get(h) or "") for h in
+                    ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP"))
+            except Exception:
+                forwarded = ""
+            return self.client_ip() in ("127.0.0.1", "::1") and not forwarded.strip()
+
         def _advertise(self):
             """Host and port the phone should use for the game socket.
 
@@ -209,6 +251,11 @@ def make_handler(public_host, tcp_port):
                         length = 0
                     raw = self.rfile.read(length).decode("utf-8", "replace") if length else ""
                     form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items()}
+                # query parameters count too, so an admin can use a plain browser
+                # URL for /admin/gold and /admin/gift; a body value still wins
+                if "?" in (self.path or ""):
+                    for k, v in parse_qs(self.path.split("?", 1)[1], keep_blank_values=True).items():
+                        form.setdefault(k, v[0])
                 self._route(method, path, form)
             except (DROPPED + (OSError,)):
                 self.close_connection = True
@@ -229,13 +276,14 @@ def make_handler(public_host, tcp_port):
                 ua = (self.headers.get("User-Agent") or "-")[:70]
             except Exception:
                 pass
+            shown_path = _redact(self.path)
             line = "%s %s -> %s, %s bytes, %.0f ms, %s" % (
-                method, self.path, self._status or "?", self._size, ms, self.client_ip())
+                method, shown_path, self._status or "?", self._size, ms, self.client_ip())
             if self._note:
                 line += ", " + self._note
             log.info("%s ua=%s", line, ua)
             RECENT.append({
-                "at": int(time.time()), "method": method, "path": self.path,
+                "at": int(time.time()), "method": method, "path": shown_path,
                 "status": self._status, "bytes": self._size, "ip": self.client_ip(),
                 "note": self._note, "ua": ua,
             })
@@ -308,11 +356,13 @@ def make_handler(public_host, tcp_port):
                 known = []
             if pid not in known:
                 # a city row cannot exist without its player, and a made-up id
-                # would only fail the foreign key
+                # would only fail the foreign key. The id list is only for the
+                # operator: this route is open, so it must not enumerate players.
                 self._status = 200
-                self._size = self._json({"ok": False, "player": pid,
-                                         "error": "no such player",
-                                         "players": known[:50], "build": BUILD})
+                body = {"ok": False, "player": pid, "error": "no such player", "build": BUILD}
+                if self._admin_ok():
+                    body["players"] = known[:50]
+                self._size = self._json(body)
                 self._note = "diag gold player=%s missing" % pid
                 return
             try:
@@ -374,7 +424,9 @@ def make_handler(public_host, tcp_port):
                 "lang_en_bytes": lang_size("en"),
                 "lang_ar_bytes": lang_size("ar"),
                 "db": dbinfo,
-                "recent_requests": list(RECENT)[-20:],
+                # request paths and client IPs are for the operator only; the
+                # build and port fields above are what the player's phone needs
+                "recent_requests": list(RECENT)[-20:] if self._admin_ok() else [],
             })
 
         def _bootstrap(self, form):
@@ -550,15 +602,11 @@ def make_handler(public_host, tcp_port):
             recipient gets the gold at once and, if they are online, the thanks
             popup straight away. Guarded by WOM_ADMIN_KEY when it is set.
             """
-            key = (os.environ.get("WOM_ADMIN_KEY") or "").strip()
-            if key and form.get("key") != key:
-                self._status = 403
-                self._size = self._json({"ok": False, "error": "bad key"})
-                return
-            if not key and self.client_ip() not in ("127.0.0.1", "::1"):
+            if not self._admin_ok(form):
                 self._status = 403
                 self._size = self._json({"ok": False,
-                                         "error": "set WOM_ADMIN_KEY to allow this from outside"})
+                                         "error": "admin key required: set WOM_ADMIN_KEY and send "
+                                                  "it in the X-Admin-Key header"})
                 return
             try:
                 to_player = int(form.get("to", 0))
@@ -609,15 +657,11 @@ def make_handler(public_host, tcp_port):
             Guarded like /admin/gift. The city document is the source of truth;
             players.gold is only a mirror, so editing that column does nothing.
             """
-            key = (os.environ.get("WOM_ADMIN_KEY") or "").strip()
-            if key and form.get("key") != key:
-                self._status = 403
-                self._size = self._json({"ok": False, "error": "bad key"})
-                return
-            if not key and self.client_ip() not in ("127.0.0.1", "::1"):
+            if not self._admin_ok(form):
                 self._status = 403
                 self._size = self._json({"ok": False,
-                                         "error": "set WOM_ADMIN_KEY to allow this from outside"})
+                                         "error": "admin key required: set WOM_ADMIN_KEY and send "
+                                                  "it in the X-Admin-Key header"})
                 return
             try:
                 player = int(form.get("player") or form.get("to") or 0)
@@ -629,6 +673,15 @@ def make_handler(public_host, tcp_port):
                 return
             set_raw = form.get("set")
             amount_raw = form.get("amount")
+            # an admin may name a player id before that player has ever logged
+            # in; creating the row here is what keeps the write from failing the
+            # city's foreign key
+            try:
+                db.get_or_create_player(player)
+            except Exception as exc:
+                self._status = 400
+                self._size = self._json({"ok": False, "error": str(exc)})
+                return
             try:
                 if set_raw not in (None, ""):
                     new = db.set_gold(player, value=int(set_raw))

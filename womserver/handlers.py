@@ -14,7 +14,7 @@ import logging
 from . import anticheat, eventitems
 from . import city as cityrules
 from . import combat, db, render
-from .registry import ONLINE
+from .registry import CHAT_ONLINE, ONLINE
 from .world import tick
 
 log = logging.getLogger("wom.handlers")
@@ -72,7 +72,18 @@ def authenticate(sess, content):
                     break
                 except (TypeError, ValueError):
                     continue
-        bound = db.session_player(content.get("sig"))
+        try:
+            bound = db.session_player(content.get("sig"))
+        except Exception:
+            # the database was unreachable even after a reconnect and retry:
+            # answer a clean refusal so the client shows a message instead of a
+            # broken login
+            log.exception("authenticate could not read the session secret")
+            payload = dict(render.auth({"id": 0, "name": ""}))
+            payload.update({"resultCode": 1,
+                            "resultMessage": "Server busy, please try again",
+                            "success": False})
+            return [("authResponse", payload)]
         if bound is not None:
             if claimed is not None and claimed != bound:
                 # the client often names a stale id here; the session secret is
@@ -101,11 +112,71 @@ def authenticate(sess, content):
 
 @handler("chatAuthenticate")
 def chat_authenticate(sess, content):
+    """The chat socket's own login.
+
+    The client opens a second connection for chat and identifies the player here
+    with the game id in `guid`. Binding it is what lets the worldChat and
+    allianceChat messages that follow on this socket be accepted at all.
+    """
+    content = content or {}
+    try:
+        pid = int(content.get("guid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid > 0:
+        sess.chat_player_id = pid
+        # the name the client sends here is the fallback when the account has
+        # none of its own, so a line is never shown as "Player"
+        sess.chat_auth_name = str(content.get("name") or "").strip()[:40]
+        CHAT_ONLINE[pid] = sess
+        log.info("chat socket bound to player %s (%s)", pid, sess.chat_auth_name)
+    else:
+        log.info("chat socket authenticated without a usable guid: %r", content.get("guid"))
     return [("chatAuthenticateResponse", {
         "resultCode": 0,
         "success": True,
+        "remainingDuration": -1,
         "filteredWords": {"lang": "en", "wholeWords": [], "insideWords": []},
     })]
+
+
+def chat_identity(sess):
+    """(player id, display name) for a chat message, from either socket."""
+    pid = getattr(sess, "chat_player_id", None) or sess.player_id
+    if not pid:
+        return None, ""
+    name = getattr(sess, "chat_name", None)
+    if not name:
+        try:
+            name = db.get_or_create_player(int(pid)).get("name") or ""
+        except Exception:
+            name = ""
+        if name in ("", "Player"):
+            name = getattr(sess, "chat_auth_name", "") or name
+        sess.chat_name = name
+    return int(pid), name
+
+
+def chat_line(sess, message, is_admin=False):
+    pid, name = chat_identity(sess)
+    return {"senderPid": int(pid or 0), "message": message,
+            "senderName": name, "isAdmin": bool(is_admin)}
+
+
+def chat_deliver(players, msg_type, line):
+    """Send one chat line to each of these players, once per player.
+
+    A player may have both a game socket and a chat socket open; the chat one is
+    used when it exists, so the same line never arrives twice.
+    """
+    for pid in players:
+        target = CHAT_ONLINE.get(int(pid)) or ONLINE.get(int(pid))
+        if target is None:
+            continue
+        try:
+            target.send(msg_type, 1, line)
+        except Exception:
+            log.exception("chat push to player %s failed", pid)
 
 
 @handler("userStatus")

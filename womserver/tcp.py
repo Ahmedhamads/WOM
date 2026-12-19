@@ -11,7 +11,10 @@ from .framing import FrameDecoder, KEEPALIVE_IN, KEEPALIVE_OUT, encode_frame
 from .handlers import dispatch, _change_messages
 from .world import tick
 
-from .registry import ONLINE
+from .registry import CHAT_ONLINE, ONLINE
+
+# the messages the client sends on its chat socket, after chatAuthenticate
+CHAT_TYPES = ("worldChat", "allianceChat", "chatAnomalyDetected")
 
 log = logging.getLogger("wom.tcp")
 
@@ -171,8 +174,12 @@ class GameServer:
                     if msg_type is None:
                         continue
                     if sess.player_id is None and msg_type not in ("authenticate", "chatAuthenticate"):
-                        log.warning("unauthenticated %r from %s", msg_type, peer)
-                        continue
+                        # the chat socket never sends the game's authenticate: it
+                        # identifies with chatAuthenticate, and only chat messages
+                        # are allowed on it
+                        if not (getattr(sess, "chat_player_id", None) and msg_type in CHAT_TYPES):
+                            log.warning("unauthenticated %r from %s", msg_type, peer)
+                            continue
                     log.info("REQ t=%s %dB player=%s", msg_type, len(text), sess.player_id)
                     try:
                         outs = dispatch(sess, msg_type, content)
@@ -193,6 +200,9 @@ class GameServer:
         finally:
             if sess.player_id is not None and ONLINE.get(sess.player_id) is sess:
                 del ONLINE[sess.player_id]
+            chat_pid = getattr(sess, "chat_player_id", None)
+            if chat_pid is not None and CHAT_ONLINE.get(chat_pid) is sess:
+                del CHAT_ONLINE[chat_pid]
             log.info("connection closed %s", peer)
             try:
                 writer.close()
