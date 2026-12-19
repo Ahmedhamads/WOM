@@ -142,3 +142,11 @@ def test_a_collect_with_nothing_waiting_pays_nothing():
     before = int(sess.city["gold"])
     support.run(sess, "bankGold", {})
     assert int(sess.city["gold"]) == before
+
+
+def test_a_tick_stamps_the_city_so_a_paste_can_be_read():
+    sess = support.session()
+    sess.city.pop("gold_ms", None)
+    assert sess.city.get("gold_ms") is None
+    support.run(sess, "status", {})
+    assert sess.city.get("gold_ms") is not None, "gold_ms is the marker that production ran"

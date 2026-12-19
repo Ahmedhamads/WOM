@@ -74,7 +74,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m10").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m12").strip()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -251,6 +251,9 @@ def make_handler(public_host, tcp_port):
                 self._status = 200
                 self._size = self._json({"ok": True, "time": int(time.time())})
                 return
+            if path.startswith("/diag/gold"):
+                self._diag_gold()
+                return
             if path.startswith("/diag"):
                 if "ui" in path or "btn=" in (self.path or ""):
                     btn = ""
@@ -272,6 +275,9 @@ def make_handler(public_host, tcp_port):
             if path == "/admin/gift":
                 self._admin_gift(form)
                 return
+            if path == "/admin/gold":
+                self._admin_gold(form)
+                return
 
             if path == "/account/register":
                 self._register(form)
@@ -285,6 +291,68 @@ def make_handler(public_host, tcp_port):
             self._note = "not found"
             self._status = 404
             self._size = self._json({"ok": False, "error": "not found"}, 404)
+
+        def _diag_gold(self):
+            """Everything about one player's gold, so nobody has to paste a city row.
+
+            /diag/gold?player=1
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                pid = int((qs.get("player") or ["1"])[0])
+            except (TypeError, ValueError):
+                pid = 1
+            try:
+                known = [int(p) for p in db.all_player_ids()]
+            except Exception:
+                known = []
+            if pid not in known:
+                # a city row cannot exist without its player, and a made-up id
+                # would only fail the foreign key
+                self._status = 200
+                self._size = self._json({"ok": False, "player": pid,
+                                         "error": "no such player",
+                                         "players": known[:50], "build": BUILD})
+                self._note = "diag gold player=%s missing" % pid
+                return
+            try:
+                city = db.load_city(pid)
+            except Exception as exc:
+                self._status = 500
+                self._size = self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                return
+            now = int(time.time() * 1000)
+            prod = int(city.get("prod_ms") or now)
+            level = 1
+            for b in city.get("buildings", []):
+                if int(b.get("y", 0)) == 10:
+                    level = int(b.get("l", 1))
+                    break
+            try:
+                from . import domain
+                amount, period_hours, capacity = domain.gold_center(level)
+            except Exception:
+                amount, period_hours, capacity = 1, 3, 4
+            self._status = 200
+            self._size = self._json({
+                "ok": True,
+                "build": BUILD,
+                "player": pid,
+                "gold": int(city.get("gold", 0) or 0),
+                "gold_stock": float(city.get("gold_stock", 0) or 0),
+                "gold_frac_center": round(float(city.get("gold_frac_center", 0) or 0), 4),
+                "gold_ms": city.get("gold_ms"),
+                "gold_ms_set": city.get("gold_ms") is not None,
+                "center_level": level,
+                "pieces_per_period": amount,
+                "period_hours": period_hours,
+                "capacity": capacity,
+                "prod_age_seconds": max(0, (now - prod) // 1000),
+                "players_table_gold": db.mirror_gold(pid),
+                "note": ("gold_ms is null until a tick of this build has run: log in once, "
+                         "then reload this page"),
+            })
+            self._note = "diag gold player=%s" % pid
 
         def _diag(self):
             host, port = self._advertise()
@@ -532,6 +600,58 @@ def make_handler(public_host, tcp_port):
             self._note = "admin gift %s -> %s (%s gold)" % (from_player, to_player, amount)
             self._status = 200
             self._size = self._json({"ok": True, "to": to_player, "amount": amount})
+
+        def _admin_gold(self, form):
+            """Set or add gold the way the game will actually see it.
+
+            POST /admin/gold  player=1&amount=500      (add)
+            POST /admin/gold  player=1&set=10000       (set exactly)
+            Guarded like /admin/gift. The city document is the source of truth;
+            players.gold is only a mirror, so editing that column does nothing.
+            """
+            key = (os.environ.get("WOM_ADMIN_KEY") or "").strip()
+            if key and form.get("key") != key:
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "bad key"})
+                return
+            if not key and self.client_ip() not in ("127.0.0.1", "::1"):
+                self._status = 403
+                self._size = self._json({"ok": False,
+                                         "error": "set WOM_ADMIN_KEY to allow this from outside"})
+                return
+            try:
+                player = int(form.get("player") or form.get("to") or 0)
+            except (TypeError, ValueError):
+                player = 0
+            if player <= 0:
+                self._status = 400
+                self._size = self._json({"ok": False, "error": "player is required"})
+                return
+            set_raw = form.get("set")
+            amount_raw = form.get("amount")
+            try:
+                if set_raw not in (None, ""):
+                    new = db.set_gold(player, value=int(set_raw))
+                    how = "set %s" % set_raw
+                else:
+                    new = db.set_gold(player, delta=int(amount_raw or 0))
+                    how = "add %s" % amount_raw
+            except (TypeError, ValueError) as exc:
+                self._status = 400
+                self._size = self._json({"ok": False, "error": str(exc)})
+                return
+            sess = db.refresh_online_city(player)
+            if sess is not None:
+                try:
+                    sess.send("goldAmountChangedEventNotification", 1, {"numberOfGolds": new})
+                except Exception:
+                    log.exception("gold push to player %s failed", player)
+            log.info("admin gold player=%s %s -> %s (%s)",
+                     player, how, new, "live session" if sess is not None else "offline")
+            self._note = "admin gold %s -> %s" % (player, new)
+            self._status = 200
+            self._size = self._json({"ok": True, "player": player, "gold": new,
+                                     "live": sess is not None})
 
         def _login(self, form):
             """Email + password -> the player id the client then logs in with."""
