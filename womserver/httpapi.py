@@ -73,6 +73,8 @@ SILENT_WAV = _silent_wav()
 # safest answer (no decoder involvement), the others are there to switch without
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
+# which zip is running, so a stale deployment is visible in the log and in /diag
+BUILD = (os.environ.get("WOM_BUILD") or "m8").strip()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -249,7 +251,16 @@ def make_handler(public_host, tcp_port):
                 self._status = 200
                 self._size = self._json({"ok": True, "time": int(time.time())})
                 return
-            if path == "/diag":
+            if path.startswith("/diag"):
+                if "ui" in path or "btn=" in (self.path or ""):
+                    btn = ""
+                    if "?" in self.path:
+                        btn = parse_qs(self.path.split("?", 1)[1]).get("btn", [""])[0]
+                    log.info("UI tap: %s (from %s)", btn or "?", self.client_ip())
+                    self._note = "UI tap: %s" % (btn or "?")
+                    self._status = 200
+                    self._size = self._json({"ok": True, "btn": btn})
+                    return
                 self._diag()
                 return
             if path.startswith("/audio/"):
@@ -284,6 +295,7 @@ def make_handler(public_host, tcp_port):
             self._status = 200
             self._size = self._json({
                 "server": "wom 1.1",
+            "build": BUILD,
                 "http_port": self.server.server_address[1],
                 "tcp_port": int(tcp_port),
                 "public_host": host,
