@@ -74,7 +74,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m16").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m18").strip()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -302,6 +302,9 @@ def make_handler(public_host, tcp_port):
             if path.startswith("/diag/gold"):
                 self._diag_gold()
                 return
+            if path.startswith("/diag/city"):
+                self._diag_city()
+                return
             if path.startswith("/diag"):
                 if "ui" in path or "btn=" in (self.path or ""):
                     btn = ""
@@ -403,6 +406,82 @@ def make_handler(public_host, tcp_port):
                          "then reload this page"),
             })
             self._note = "diag gold player=%s" % pid
+
+        @staticmethod
+        def _city_verdict(unfinished, buildings):
+            broken = [b for b in unfinished if not b.get("has_job")]
+            damaged = [b for b in buildings if not b.get("healthy")]
+            if broken:
+                return ("unfinished buildings with no job: the client opens the "
+                        "ask-friends window on them")
+            if damaged:
+                return ("these buildings are not at full health for their level: "
+                        "the client draws them damaged and asks friends for parts")
+            return "every building is finished and healthy: the client shows normal windows"
+
+        def _diag_city(self):
+            """Which buildings the client will draw as construction sites.
+
+            /diag/city?player=1
+            A building with c=false and no construction job is a dead end in the
+            client: it opens the "ask friends for help" window and nothing else.
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                pid = int((qs.get("player") or ["1"])[0])
+            except (TypeError, ValueError):
+                pid = 1
+            try:
+                known = [int(p) for p in db.all_player_ids()]
+            except Exception:
+                known = []
+            if pid not in known:
+                self._status = 200
+                body = {"ok": False, "player": pid, "error": "no such player", "build": BUILD}
+                if self._admin_ok():
+                    body["players"] = known[:50]
+                self._size = self._json(body)
+                return
+            try:
+                city = db.load_city(pid)
+            except Exception as exc:
+                self._status = 500
+                self._size = self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                return
+            jobs = [{"instanceId": int(j.get("instanceId", -1)),
+                     "targetLevel": int(j.get("targetLevel", 1))}
+                    for j in (city.get("construction_jobs") or [])]
+            from . import domain
+            buildings = []
+            for b in (city.get("buildings") or []):
+                btype = int(b.get("y", 0))
+                level = int(b.get("l", 1))
+                hp = int(round(float(b.get("h", 0) or 0)))
+                try:
+                    expected = int(domain.health_for(btype, level))
+                except Exception:
+                    expected = None
+                # the client's isHealthy() is an exact comparison against its
+                # own health table: anything else is drawn as a damaged
+                # building, and a damaged building's tap asks friends for parts
+                buildings.append({"instance": int(b.get("i", -1)), "type": btype,
+                                  "level": level, "finished": bool(b.get("c")),
+                                  "health": hp, "expected_health": expected,
+                                  "healthy": (expected is None or hp == expected)})
+            unfinished = [b for b in buildings if not b["finished"]]
+            self._status = 200
+            self._size = self._json({
+                "ok": True,
+                "build": BUILD,
+                "player": pid,
+                "buildings_total": len(buildings),
+                "unfinished": unfinished,
+                "damaged": [b for b in buildings if not b["healthy"]],
+                "construction_jobs": jobs,
+                "verdict": self._city_verdict(unfinished, buildings),
+                "buildings": buildings,
+            })
+            self._note = "diag city player=%s unfinished=%d" % (pid, len(unfinished))
 
         def _diag(self):
             host, port = self._advertise()

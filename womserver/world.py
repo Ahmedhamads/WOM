@@ -5,7 +5,10 @@ Field names mirror the offline simulation that ships inside the client
 same payloads the client already accepts can be produced from real server state.
 """
 
+import logging
 import time
+
+from . import domain
 
 TOWN_CENTER = 10
 GRID_ROWS = 200
@@ -67,7 +70,8 @@ def new_city() -> dict:
         "recon_points": 0,
         "grid": {"rows": GRID_ROWS, "cols": GRID_COLS},
         "buildings": [
-            {"i": 1, "y": TOWN_CENTER, "l": 1, "x": -16, "py": -16, "h": 1000, "f": 0, "c": True}
+            {"i": 1, "y": TOWN_CENTER, "l": 1, "x": -16, "py": -16,
+             "h": domain.health_for(TOWN_CENTER, 1), "f": 0, "c": True}
         ],
         "construction_jobs": [],
         "units": {},
@@ -126,25 +130,84 @@ def ensure(city: dict) -> dict:
     city.setdefault("owner_level", 1)
     city.setdefault("number_of_workers", 1)
     _finish_standing_city_center(city)
+    _repair_health(city)
     return city
 
 
-def _finish_standing_city_center(city: dict) -> None:
-    """A City Center with no job on it is a finished building.
+log = logging.getLogger("wom.world")
 
-    Older saves carried it with c=False, which the client draws as a
-    construction site: tapping it opens that window, whose only action is "ask
-    friends for help", instead of the building's own options.
+
+def _finish_standing_city_center(city: dict) -> None:
+    """A building with no construction job on it is a finished building.
+
+    Older saves carried the City Center, and sometimes other buildings, with
+    c=False. The client draws c=False as a construction site: tapping it opens
+    that window, whose only action is "ask friends for help", so the player can
+    never do anything with the building. A building that is genuinely under
+    construction always has a job in construction_jobs, so "no job" is exactly
+    the broken case.
     """
     jobs = {int(j.get("instanceId", -1)) for j in (city.get("construction_jobs") or [])}
+    repaired = []
     for b in city.get("buildings") or []:
-        if int(b.get("y", 0)) != TOWN_CENTER:
-            continue
         if b.get("c"):
             continue
         if int(b.get("i", -1)) in jobs:
             continue
         b["c"] = True
+        repaired.append((int(b.get("i", -1)), int(b.get("y", 0))))
+    if repaired:
+        log.info("unfinished buildings repaired (no job on them): %s",
+                 ", ".join("instance %s type %s" % (i, y) for i, y in repaired))
+
+
+PLACEHOLDER_HEALTH = 1000
+
+
+def _repair_health(city: dict) -> None:
+    """Put health back to what the client's own table says for the level.
+
+    The client decides "damaged" with an exact comparison:
+    healthPointsPerLevel[level-1] == healthPoint. Anything else is drawn as a
+    damaged building, and tapping a damaged building opens the repair window,
+    which wants building parts and otherwise only offers "ask a friend".
+    Older builds wrote a flat 1000 for every building, so those saves read as
+    damaged; that placeholder is what this repairs. Real battle damage is any
+    other number and is left alone.
+    """
+    fixed = []
+    for b in city.get("buildings") or []:
+        btype = int(b.get("y", 0))
+        level = int(b.get("l", 1))
+        try:
+            expected = int(domain.health_for(btype, level))
+        except Exception:
+            continue
+        if expected <= 0:
+            continue
+        have = int(round(float(b.get("h", 0) or 0)))
+        if have > expected:
+            b["h"] = expected
+            fixed.append((int(b.get("i", -1)), btype, have, expected))
+        elif have == PLACEHOLDER_HEALTH and expected != PLACEHOLDER_HEALTH:
+            b["h"] = expected
+            fixed.append((int(b.get("i", -1)), btype, have, expected))
+    if fixed:
+        log.info("building health repaired to the table: %s",
+                 ", ".join("instance %s type %s %s->%s" % f for f in fixed))
+
+
+def unfinished_buildings(city: dict):
+    """Buildings the client will draw as construction sites, for /diag."""
+    jobs = {int(j.get("instanceId", -1)) for j in (city.get("construction_jobs") or [])}
+    out = []
+    for b in city.get("buildings") or []:
+        if b.get("c"):
+            continue
+        out.append({"instance": int(b.get("i", -1)), "type": int(b.get("y", 0)),
+                    "level": int(b.get("l", 1)),
+                    "has_job": int(b.get("i", -1)) in jobs})
+    return out
 
 
 def bump(city: dict, name: str, amount=1) -> int:
@@ -190,7 +253,8 @@ def tick(city: dict, ts_ms=None) -> dict:
 def place_building(city: dict, type_id: int, x: int, y: int, level: int = 1) -> dict:
     inst = city["next_instance_id"]
     city["next_instance_id"] = inst + 1
-    b = {"i": inst, "y": type_id, "l": level, "x": x, "py": y, "h": 1000, "f": 0, "c": False}
+    b = {"i": inst, "y": type_id, "l": level, "x": x, "py": y,
+         "h": domain.health_for(type_id, level), "f": 0, "c": False}
     city["buildings"].append(b)
     return b
 
