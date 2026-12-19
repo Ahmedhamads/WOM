@@ -8,10 +8,11 @@ client never hangs.
 """
 
 import logging
+import math
 import random
 
 from . import city as cityrules
-from . import combat, db, domain, render
+from . import combat, db, domain, eventitems, render
 from .handlers import HANDLERS, _after_change, handler
 from .registry import ONLINE
 
@@ -61,13 +62,91 @@ def bank_gold(sess, content):
 
 
 # ---------------------------------------------------------------- items/workers
+# The client builds the store list itself (GetStoreItemsCommand) and sends
+# buyItem with one of these ids. The resource packs are three per resource:
+# +10% of capacity, +50% of capacity, and fill to capacity.
+STORE_RESOURCE_ITEMS = {
+    3001: ("1", 0.10), 3002: ("1", 0.50), 3003: ("1", None),   # Lumber
+    3004: ("2", 0.10), 3005: ("2", 0.50), 3006: ("2", None),   # Stone
+    3007: ("3", 0.10), 3008: ("3", 0.50), 3009: ("3", None),   # Might
+    3010: ("4", 0.10), 3011: ("4", 0.50), 3012: ("4", None),   # Iron
+}
+STORE_CAPACITY_ITEM = 3013
+STORE_MAX_CAPACITY_BOOSTS = 10
+
+
+def _resource_price(amount):
+    """The client's own formula (StoreUtil.resourcePrice): int(sqrt(amount/2)^0.75)."""
+    if amount <= 0:
+        return 0
+    return int(math.pow(math.sqrt(amount / 2.0), 0.75))
+
+
+def _resource_amounts(city):
+    res = city.get("resources") or {}
+    return {str(k): int(res.get(str(k), 0) or 0) for k in (1, 2, 3, 4)}
+
+
 @handler("buyItem")
 def buy_item(sess, content):
     content = content or {}
     item = int(content.get("itemId", 0) or 0)
     if item == 1001:
         return _hire_worker(sess)
+    if item in STORE_RESOURCE_ITEMS:
+        return _buy_resource(sess, item)
+    if item == STORE_CAPACITY_ITEM:
+        return _buy_capacity(sess, item)
     return _no("buyItem", "That item is not for sale here", {"itemId": item})
+
+
+def _buy_resource(sess, item):
+    """A resource pack bought with gold: the wood and stone he tried to buy."""
+    key, share = STORE_RESOURCE_ITEMS[item]
+    per_resource = int(eventitems.total_capacity(sess.city)) >> 2
+    res = sess.city.setdefault("resources", {})
+    current = int(res.get(key, 0) or 0)
+    if per_resource <= 0:
+        return _no("buyItem", "Storage is not ready yet", {"itemId": item})
+    if current >= per_resource:
+        return _no("buyItem", "Your storage is full", {"itemId": item})
+    if share is None:
+        amount = per_resource - current
+    else:
+        amount = int(per_resource * share)
+    amount = min(amount, per_resource - current)
+    if amount <= 0:
+        return _no("buyItem", "Your storage is full", {"itemId": item})
+    price = _resource_price(amount)
+    gold = int(sess.city.get("gold", 0) or 0)
+    if price > gold:
+        return _no("buyItem", "Not enough gold", {"itemId": item})
+    sess.city["gold"] = gold - price
+    res[key] = current + amount
+    log.info("store: player %s bought resource %s +%s for %s gold (gold %s -> %s)",
+             sess.player_id, key, amount, price, gold, sess.city["gold"])
+    return [("buyItemResponse", render.ok(itemId=item)),
+            ("resourcesChangedEventNotification", {"resources": _resource_amounts(sess.city)})] \
+        + _after_change(sess)
+
+
+def _buy_capacity(sess, item):
+    """The stockpile boost: more room for every resource, the last item in the tab."""
+    count = int(sess.city.get("stockpile_boost_count", 0) or 0)
+    if count >= STORE_MAX_CAPACITY_BOOSTS:
+        return _no("buyItem", "No more storage upgrades", {"itemId": item})
+    price = count * 50 + 50
+    gold = int(sess.city.get("gold", 0) or 0)
+    if price > gold:
+        return _no("buyItem", "Not enough gold", {"itemId": item})
+    base = int(sess.city.get("total_resource_capacity", 10000) or 10000)
+    bare = int(base / (1 + 0.1 * count))
+    sess.city["total_resource_capacity"] = int(bare * (1.1 + 0.1 * count))
+    sess.city["stockpile_boost_count"] = count + 1
+    sess.city["gold"] = gold - price
+    log.info("store: player %s bought a stockpile boost for %s gold (capacity %s -> %s)",
+             sess.player_id, price, base, sess.city["total_resource_capacity"])
+    return [("buyItemResponse", render.ok(itemId=item))] + _after_change(sess)
 
 
 def _hire_worker(sess):
