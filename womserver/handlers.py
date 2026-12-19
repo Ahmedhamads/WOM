@@ -113,8 +113,13 @@ def user_status(sess, content):
     gifts = db.unclaimed_gold_gifts(sess.player_id) if sess.player_id else []
     if gifts:
         db.mark_gold_gifts_notified([g["id"] for g in gifts])
+        # gold credited while the player was away is in the database, not in the
+        # copy this session loaded: reload it and let the counters below move
+        # the number on screen
         sess.city = db.load_city(sess.player_id)
-    return [("userStatusResponse", render.user_status(sess.player, sess.city, gifts))]
+        sess.last_saved_gold = int(sess.city.get("gold", 0) or 0)
+    return [("userStatusResponse", render.user_status(sess.player, sess.city, gifts))] \
+        + _change_messages(sess)
 
 
 @handler("status")
@@ -160,9 +165,27 @@ def _change_messages(sess):
         sig = _signature(payload)
         if last.get(msg_type) != sig:
             last[msg_type] = sig
+            if msg_type == "goldAmountChangedEventNotification":
+                log.info("gold push: player=%s value=%s",
+                         getattr(sess, "player_id", None), payload["numberOfGolds"])
             out.append((msg_type, payload))
     sess.last_counters = last
     return out
+
+
+def _push_changes(sess):
+    """Send another player's live session the numbers that just changed.
+
+    Used when a request changed someone else's city (a battle, a tournament
+    hit): their client only redraws a counter when it is told the new value.
+    """
+    if sess is None:
+        return
+    try:
+        for msg_type, payload in _after_change(sess):
+            sess.send(msg_type, 1, payload)
+    except Exception:
+        log.exception("push to player %s failed", getattr(sess, "player_id", "?"))
 
 
 def _after_change(sess):
@@ -400,6 +423,7 @@ def end_attack(sess, content):
                                   sess.city.get("owner_level", 1),
                                   defender_city.get("owner_level", 1))
     db.save_city(defender_id, defender_city)
+    _push_changes(db.refresh_online_city(defender_id))
     sess.save()
 
     entry = combat.log_entry(0, sess.player_id, sess.player.get("name"), defender_id,

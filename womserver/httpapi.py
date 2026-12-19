@@ -74,7 +74,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m8").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m9").strip()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -507,7 +507,15 @@ def make_handler(public_host, tcp_port):
                 self._size = self._json({"ok": False, "error": str(exc)})
                 return
             other = ONLINE.get(int(to_player))
+            gold_now = int(db.load_city(int(to_player)).get("gold", 0) or 0)
             if other is not None:
+                # the credit went into the database; the live session holds the
+                # older copy of the city and would write it back, so hand it the
+                # fresh one before telling it the new total
+                fresh = db.refresh_online_city(int(to_player))
+                if fresh is not None:
+                    other = fresh
+                    gold_now = int(fresh.city.get("gold", 0) or 0)
                 sender = db.get_or_create_player(from_player) if from_player else {"name": ""}
                 try:
                     other.send("goldGiftReceivedEventNotification", 1, {
@@ -515,9 +523,12 @@ def make_handler(public_host, tcp_port):
                                             "a": render.avatar(sender.get("name"))},
                                  "amount": int(amount)}})
                     other.send("goldAmountChangedEventNotification", 1,
-                               {"numberOfGolds": int(db.load_city(to_player).get("gold", 0) or 0)})
+                               {"numberOfGolds": gold_now})
                 except Exception:
-                    pass
+                    log.exception("gift push to player %s failed", to_player)
+            log.info("gold gift %s -> %s: %s (now %s, %s)",
+                     from_player, to_player, amount, gold_now,
+                     "live session" if other is not None else "offline")
             self._note = "admin gift %s -> %s (%s gold)" % (from_player, to_player, amount)
             self._status = 200
             self._size = self._json({"ok": True, "to": to_player, "amount": amount})

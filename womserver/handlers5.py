@@ -9,7 +9,7 @@ import logging
 from . import anticheat, eventitems
 from . import city as cityrules
 from . import combat, db, domain, render, traps
-from .handlers import HANDLERS, _after_change, handler
+from .handlers import HANDLERS, _after_change, _push_changes, handler
 from .registry import ONLINE
 from .world import now_ms
 
@@ -58,6 +58,7 @@ def tournament_attack(sess, content):
     report, star = combat.resolve(
         sess.city, dcity, info, sess.city.get("owner_level", 1), dcity.get("owner_level", 1))
     db.save_city(target, dcity)
+    _push_changes(db.refresh_online_city(target))
     alliance = db.alliance_of(sess.player_id)
     points = star * 20
     if alliance and points:

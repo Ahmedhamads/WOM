@@ -16,6 +16,19 @@ from .registry import ONLINE
 log = logging.getLogger("wom.tcp")
 
 
+def merged_gold(local_gold, last_saved_gold, db_gold):
+    """Gold the database holds now, plus what this session changed since.
+
+    Gold can be credited from outside a session: a gift, an admin credit, a
+    manual edit of the row. The session keeps its own copy of the city and writes
+    it back after every request, so without this the credit is silently
+    overwritten and the number on the client never moves.
+    """
+    if last_saved_gold is None:
+        return int(local_gold)
+    return max(0, int(db_gold) + (int(local_gold) - int(last_saved_gold)))
+
+
 class Session:
     def __init__(self, writer):
         self.writer = writer
@@ -35,18 +48,40 @@ class Session:
         self._pushed = 0
         self.last_status_sig = None
         self.last_counters = {}
+        # the gold value this session last wrote, so an outside credit can be
+        # told apart from this session's own spending
+        self.last_saved_gold = None
 
     def attach(self, player_id):
         self.player_id = int(player_id)
         self.player = db.get_or_create_player(self.player_id)
         self.city = tick(db.load_city(self.player_id))
+        self.last_saved_gold = int(self.city.get("gold", 0) or 0)
         db.touch(self.player_id)
         ONLINE[self.player_id] = self
         log.info("player %s attached (%s)", self.player_id, self.player.get("name"))
 
     def save(self):
         if self.player_id is not None and self.city is not None:
+            self._merge_outside_gold()
             db.save_city(self.player_id, self.city)
+            self.last_saved_gold = int(self.city.get("gold", 0) or 0)
+
+    def _merge_outside_gold(self):
+        if self.last_saved_gold is None:
+            return
+        try:
+            db_gold = int(db.load_city(self.player_id).get("gold", 0) or 0)
+        except Exception:
+            return
+        if db_gold == self.last_saved_gold:
+            return
+        local = int(self.city.get("gold", 0) or 0)
+        merged = merged_gold(local, self.last_saved_gold, db_gold)
+        if merged != local:
+            log.info("gold merge player=%s db=%s local=%s -> %s",
+                     self.player_id, db_gold, local, merged)
+            self.city["gold"] = merged
 
     def send(self, msg_type, msg_id, content):
         payload = json.dumps({"t": msg_type, "m": msg_id, "c": content}, separators=(",", ":"))
