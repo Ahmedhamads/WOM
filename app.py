@@ -99,7 +99,8 @@ def main():
     if dups:
         logging.info("message handlers defined more than once (last module wins): %s",
                      ", ".join(sorted(dups)))
-    logging.info("ready: HTTP :%s, game socket :%s", public_port, tcp_port)
+    logging.info("ready: HTTP :%s, game socket :%s (build %s)", public_port, tcp_port,
+                 os.environ.get("WOM_BUILD") or "m8")
 
     while True:
         try:
