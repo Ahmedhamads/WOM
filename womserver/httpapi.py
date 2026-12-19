@@ -74,7 +74,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m19").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m20").strip()
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -305,6 +305,12 @@ def make_handler(public_host, tcp_port):
             if path.startswith("/diag/city"):
                 self._diag_city()
                 return
+            if path.startswith("/diag/status"):
+                self._diag_status()
+                return
+            if path.startswith("/admin/status"):
+                self._admin_status()
+                return
             if path.startswith("/diag"):
                 if "ui" in path or "btn=" in (self.path or ""):
                     btn = ""
@@ -411,6 +417,10 @@ def make_handler(public_host, tcp_port):
         def _city_verdict(unfinished, buildings):
             broken = [b for b in unfinished if not b.get("has_job")]
             damaged = [b for b in buildings if not b.get("healthy")]
+            zero = [b for b in buildings if not b.get("level_ok", True)]
+            if zero:
+                return ("buildings at level 0: the client indexes its per-level "
+                        "tables with level-1 and throws, which freezes its frame loop")
             if broken:
                 return ("unfinished buildings with no job: the client opens the "
                         "ask-friends window on them")
@@ -467,8 +477,10 @@ def make_handler(public_host, tcp_port):
                 buildings.append({"instance": int(b.get("i", -1)), "type": btype,
                                   "level": level, "finished": bool(b.get("c")),
                                   "health": hp, "expected_health": expected,
-                                  "healthy": (expected is None or hp == expected)})
+                                  "healthy": (expected is None or hp == expected),
+                                  "level_ok": level >= 1})
             unfinished = [b for b in buildings if not b["finished"]]
+            zero_level = [b for b in buildings if not b["level_ok"]]
             self._status = 200
             self._size = self._json({
                 "ok": True,
@@ -477,11 +489,78 @@ def make_handler(public_host, tcp_port):
                 "buildings_total": len(buildings),
                 "unfinished": unfinished,
                 "damaged": [b for b in buildings if not b["healthy"]],
+                "zero_level": zero_level,
                 "construction_jobs": jobs,
                 "verdict": self._city_verdict(unfinished, buildings),
                 "buildings": buildings,
             })
             self._note = "diag city player=%s unfinished=%d" % (pid, len(unfinished))
+
+        def _diag_status(self):
+            """Exactly the statusNotification payload for one player.
+
+            /diag/status?player=1 - paste-friendly JSON, so the payload that the
+            client parses can be read without a phone in hand.
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                pid = int((qs.get("player") or ["1"])[0])
+            except (TypeError, ValueError):
+                pid = 1
+            try:
+                known = [int(p) for p in db.all_player_ids()]
+            except Exception:
+                known = []
+            if pid not in known:
+                self._status = 200
+                body = {"ok": False, "player": pid, "error": "no such player", "build": BUILD}
+                if self._admin_ok():
+                    body["players"] = known[:50]
+                self._size = self._json(body)
+                return
+            try:
+                city = db.load_city(pid)
+                player = db.get_player(pid) if hasattr(db, "get_player") else {"id": pid}
+            except Exception as exc:
+                self._status = 500
+                self._size = self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)})
+                return
+            payload = render.status(player or {"id": pid}, city)
+            self._status = 200
+            self._size = self._json({"ok": True, "build": BUILD, "player": pid,
+                                     "variant": render.variant_of(pid),
+                                     "bytes": len(json.dumps(payload)),
+                                     "payload": payload})
+            self._note = "diag status player=%s" % pid
+
+        def _admin_status(self):
+            """Pick a reduced status payload for one player, to bisect a stuck client.
+
+            /admin/status?player=1&variant=minimal   (variants: %s)
+            /admin/status?player=1&variant=full      (back to normal)
+            """ % ", ".join(render.VARIANTS)
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            if not self._admin_ok():
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "admin key required"}, 403)
+                return
+            try:
+                pid = int((qs.get("player") or ["1"])[0])
+            except (TypeError, ValueError):
+                pid = 1
+            name = (qs.get("variant") or [""])[0]
+            try:
+                applied = render.set_variant(pid, name)
+            except ValueError as exc:
+                self._status = 400
+                self._size = self._json({"ok": False, "error": str(exc),
+                                         "variants": list(render.VARIANTS)}, 400)
+                return
+            log.info("status variant for player %s set to %s", pid, applied)
+            self._status = 200
+            self._size = self._json({"ok": True, "player": pid, "variant": applied,
+                                     "note": "reload the game; the next status uses this"})
+            self._note = "admin status player=%s variant=%s" % (pid, applied)
 
         def _diag(self):
             host, port = self._advertise()

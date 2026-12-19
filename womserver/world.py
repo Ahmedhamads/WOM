@@ -179,6 +179,14 @@ def _repair_health(city: dict) -> None:
     for b in city.get("buildings") or []:
         btype = int(b.get("y", 0))
         level = int(b.get("l", 1))
+        if level < 1 and b.get("c"):
+            # a finished building at level 0 is what a repaired save leaves
+            # behind: the client indexes its per-level tables with level-1, so
+            # level 0 throws inside its per-frame production update
+            b["l"] = 1
+            level = 1
+            log.info("building level repaired: instance %s type %s 0->1",
+                     int(b.get("i", -1)), btype)
         try:
             expected = int(domain.health_for(btype, level))
         except Exception:
