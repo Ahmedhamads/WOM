@@ -882,7 +882,8 @@ def _job_finished_messages(sess, finished):
                 "h": int(round(float(building.get("h", 0) or 0))),
                 "p": {"x": int(building.get("x", 0)), "y": int(building.get("py", 0))},
                 "f": int(building.get("f", 0)),
-                "c": bool(building.get("c", True)),
+                # the client's incomplete flag, inverted from our save
+                "c": not bool(building.get("c", True)),
             }
         payload = {
             "instanceId": inst,
