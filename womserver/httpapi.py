@@ -34,6 +34,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -49,6 +50,11 @@ HANDSHAKE_KEY = b"PeakRocks2013z0_!"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("WOM_DATA_DIR", os.path.join(_HERE, "..", "data"))
 ASSET_DIR = os.environ.get("WOM_ASSET_DIR", os.path.join(_HERE, "..", "assets-remote"))
+
+# One MPEG-1 Layer III frame of silence (128 kbps, 44.1 kHz): what the client
+# gets for a sound we do not have.
+SILENT_MP3 = bytes([0xFF, 0xFB, 0x90, 0x64]) + b"\x00" * 413
+SILENT_AUDIO = (os.environ.get("WOM_SILENT_AUDIO") or "1").strip().lower() not in ("0", "false", "no")
 
 # text (default) serves the language document the way the client's own i18n
 # bootstrap reads it; base64 is kept only to reproduce the old behaviour.
@@ -326,6 +332,12 @@ def make_handler(public_host, tcp_port):
                 fbid = info.get("fbid")
                 fb_token = info.get("fb_token")
                 player = None
+                device_account = db.take_device_login(device)
+                if device_account is None:
+                    device_account = db.take_device_login("ip:" + self.client_ip())
+                if device_account is not None:
+                    player = db.get_or_create_player(device_account)
+                    log.info("handshake on a device that just signed in: player %s", device_account)
                 if fbid:
                     player = db.player_for_facebook(fbid)
                     log.info("handshake with a Facebook id (%s): %s", str(fbid)[:24],
@@ -369,7 +381,7 @@ def make_handler(public_host, tcp_port):
                     "gameid": player["id"],
                     "user": player["id"],
                     "name": player.get("name"),
-                    "sig": "",
+                    "sig": db.new_session(player["id"]),
                     "timestamp": int(time.time()),
                     "fbid": "",
                     "kid": "1",
@@ -435,8 +447,20 @@ def make_handler(public_host, tcp_port):
             gameid = db.check_password(form.get("email", ""), form.get("password", ""))
             self._status = 200
             if gameid:
+                # A token bound to that player is what lets the client's normal
+                # authenticate step land in this account's city instead of a new guest.
+                token = db.create_token(form.get("device", ""), int(gameid))
+                db.bind_device_login(form.get("device", ""), int(gameid))
+                # A build that does not send a device id still has to reach its
+                # account, so remember it for the address that just signed in.
+                # Only then: with a device id the binding is exact and this
+                # weaker one is skipped.
+                if not form.get("device"):
+                    db.bind_device_login("ip:" + self.client_ip(), int(gameid))
                 self._note = "login ok player=%s" % gameid
-                self._size = self._json({"data": {"ok": True, "gameid": gameid}})
+                self._size = self._json({"data": {"ok": True, "gameid": gameid,
+                                                  "token": token,
+                                                  "expires": int(time.time()) + 2592000}})
             else:
                 self._note = "login refused"
                 self._size = self._json({"data": {"ok": False,
@@ -445,20 +469,43 @@ def make_handler(public_host, tcp_port):
         def _register(self, form):
             self._note = "register"
             result = db.register(form.get("email", ""), form.get("password", ""), form.get("name"))
+            if result.get("ok"):
+                result["token"] = db.create_token(form.get("device", ""), int(result["gameid"]))
+                db.bind_device_login(form.get("device", ""), int(result["gameid"]))
+                if not form.get("device"):
+                    db.bind_device_login("ip:" + self.client_ip(), int(result["gameid"]))
+                result["expires"] = int(time.time()) + 2592000
             self._status = 200
             self._size = self._json({"data": result})
 
         def _asset(self, path):
-            rel = path[len("/audio/"):].replace("..", "")
-            full = os.path.join(ASSET_DIR, rel)
-            if not os.path.isfile(full):
-                self._status = 404
-                self._size = self._send(404, b"not found", "text/plain")
-                return
-            ctype = "audio/mpeg" if full.endswith(".mp3") else "application/octet-stream"
-            with open(full, "rb") as fh:
+            # The client asks for "<name>.cache<version>"; the version is a cache
+            # buster, so look for the plain name in any audio format we can serve.
+            rel = path[len("/audio/"):].replace("..", "").split("?")[0]
+            name = re.sub(r"\.cache\d+$", "", rel)
+            for candidate in (rel, name, name + ".mp3", name + ".ogg", name + ".wav"):
+                full = os.path.join(ASSET_DIR, candidate)
+                if os.path.isfile(full):
+                    ctype = ("audio/mpeg" if full.endswith(".mp3") else
+                             "audio/ogg" if full.endswith(".ogg") else
+                             "audio/wav" if full.endswith(".wav") else
+                             "application/octet-stream")
+                    with open(full, "rb") as fh:
+                        self._status = 200
+                        self._size = self._send(200, fh.read(), ctype)
+                    return
+            if SILENT_AUDIO:
+                # The game's sounds are remote assets from the original host and
+                # are not inside the APK or the SWF, so there is nothing real to
+                # send. One silent frame keeps the client quiet instead of
+                # erroring on every sound; drop the real files in the audio
+                # folder and they are served under the same names.
+                self._note = "audio placeholder: %s" % name[:40]
                 self._status = 200
-                self._size = self._send(200, fh.read(), ctype)
+                self._size = self._send(200, SILENT_MP3, "audio/mpeg")
+                return
+            self._status = 404
+            self._size = self._send(404, b"not found", "text/plain")
 
     return Handler
 
