@@ -11,6 +11,23 @@ from womserver import db, tcp
 from womserver.registry import ONLINE
 
 
+class _Writer:
+    """A stand-in for the socket, so a session can be saved in a test."""
+
+    def write(self, data):
+        pass
+
+
+class _LiveSession(tcp.Session):
+    def __init__(self):
+        super().__init__(_Writer())
+        self.sent = []
+
+    def send(self, msg_type, msg_id, content):
+        self.sent.append((msg_type, content))
+
+
+
 def test_merged_gold_keeps_an_outside_credit():
     # database was credited 500 behind this session's back, session spent 100
     assert tcp.merged_gold(local_gold=900, last_saved_gold=1000, db_gold=1500) == 1400
@@ -25,7 +42,7 @@ def test_merged_gold_keeps_an_outside_credit():
 def test_a_session_save_does_not_wipe_gold_credited_while_it_was_open():
     sess = support.session()
     sess.save()
-    live = tcp.Session(None)
+    live = _LiveSession()
     live.player_id = sess.player_id
     live.city = db.load_city(sess.player_id)
     live.last_saved_gold = int(live.city["gold"])
@@ -35,6 +52,9 @@ def test_a_session_save_does_not_wipe_gold_credited_while_it_was_open():
     live.save()                                        # next request writes its copy
     assert int(db.load_city(sess.player_id)["gold"]) == int(live.last_saved_gold)
     assert int(live.city["gold"]) == 100_000 + 700
+    # and the client was told the new number, not just the database
+    pushed = [c for t, c in live.sent if t == "goldAmountChangedEventNotification"]
+    assert pushed and pushed[-1]["numberOfGolds"] == 100_700
 
 
 def test_refresh_online_city_hands_the_credit_to_the_live_copy():
@@ -76,3 +96,49 @@ def test_a_second_status_does_not_repeat_an_unchanged_gold_push():
     support.run(sess, "status", {})
     again = support.run(sess, "status", {})
     assert [t for t, _ in again] == ["statusNotification"]
+
+
+def _age_city(sess, hours):
+    """Pretend the city has not been looked at for this many hours."""
+    sess.city["prod_ms"] = int(sess.city["prod_ms"]) - int(hours * 3_600_000)
+
+
+def test_the_city_center_earns_gold_over_time():
+    sess = support.session()
+    support.run(sess, "status", {})
+    assert int(sess.city.get("gold_stock", 0) or 0) == 0
+    _age_city(sess, 3)
+    support.run(sess, "status", {})
+    assert int(sess.city["gold_stock"]) == 1, sess.city.get("gold_stock")
+
+
+def test_the_city_center_stops_at_its_capacity():
+    sess = support.session()
+    support.run(sess, "status", {})
+    _age_city(sess, 240)
+    support.run(sess, "status", {})
+    assert int(sess.city["gold_stock"]) == 4
+
+
+def test_collecting_the_city_center_pays_and_moves_the_counter():
+    sess = support.session()
+    support.run(sess, "status", {})
+    _age_city(sess, 9)
+    support.run(sess, "status", {})
+    ready = int(sess.city["gold_stock"])
+    assert ready == 3
+    before = int(sess.city["gold"])
+
+    out = support.run(sess, "bankGold", {})
+    assert int(sess.city["gold"]) == before + ready
+    pushes = [c for t, c in out if t == "goldAmountChangedEventNotification"]
+    assert pushes and pushes[-1]["numberOfGolds"] == before + ready
+    assert int(sess.city.get("gold_stock", 0) or 0) == 0
+
+
+def test_a_collect_with_nothing_waiting_pays_nothing():
+    sess = support.session()
+    support.run(sess, "status", {})
+    before = int(sess.city["gold"])
+    support.run(sess, "bankGold", {})
+    assert int(sess.city["gold"]) == before

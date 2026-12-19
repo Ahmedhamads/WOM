@@ -5,6 +5,8 @@ offUpgrade, offMove, offCancel, offRecycle), but against the shared server-side
 city and the real balance data from the client's domain file.
 """
 
+import os
+
 from . import domain, eventitems
 from .world import bump, bump_produced, find_building, now_ms
 
@@ -181,7 +183,49 @@ def produce(city, ts=None):
         if grown >= 1:
             bump_produced(city, rid, int(grown))
     _accrue_gold(city, hours)
+    _accrue_center_gold(city, hours)
     return {k: int(v) for k, v in gained.items() if v >= 1}
+
+
+def _accrue_center_gold(city, hours):
+    """Gold waiting in the City Center for the player to collect.
+
+    This is the game's own mechanic: the City Center pays one piece every few
+    hours up to a small capacity, and the player taps it to bank the gold. Without
+    this the collect button always had nothing to give, so gold never went up.
+    """
+    # the City Center is the player's main building: it stands from the first
+    # login (the default city carries it unfinished) and pays gold while it does
+    center = None
+    for b in city.get("buildings", []):
+        if int(b.get("y", 0)) == 10:
+            center = b
+            break
+    if center is None:
+        return 0
+    amount, period_hours, capacity = domain.gold_center(int(center.get("l", 1)))
+    multiplier = _gold_multiplier()
+    stock = float(city.get("gold_stock", 0) or 0)
+    if stock >= capacity:
+        city["gold_stock"] = capacity
+        return 0
+    frac = float(city.get("gold_frac_center", 0) or 0) + (hours / period_hours) * amount * multiplier
+    whole = int(frac)
+    city["gold_frac_center"] = frac - whole
+    if whole > 0:
+        stock = min(capacity, stock + whole)
+        city["gold_stock"] = stock
+        return int(min(capacity, whole))
+    return 0
+
+
+def _gold_multiplier():
+    """WOM_GOLD_MULTIPLIER speeds up the City Center, for testing a slow rate."""
+    try:
+        value = float(os.environ.get("WOM_GOLD_MULTIPLIER") or 1)
+    except (TypeError, ValueError):
+        return 1.0
+    return value if value > 0 else 1.0
 
 
 def _accrue_gold(city, hours):

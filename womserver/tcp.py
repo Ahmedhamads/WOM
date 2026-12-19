@@ -8,7 +8,7 @@ import logging
 from . import anticheat, db
 from .cipher import server_cipher
 from .framing import FrameDecoder, KEEPALIVE_IN, KEEPALIVE_OUT, encode_frame
-from .handlers import dispatch
+from .handlers import dispatch, _change_messages
 from .world import tick
 
 from .registry import ONLINE
@@ -63,25 +63,40 @@ class Session:
 
     def save(self):
         if self.player_id is not None and self.city is not None:
-            self._merge_outside_gold()
+            merged = self._merge_outside_gold()
             db.save_city(self.player_id, self.city)
             self.last_saved_gold = int(self.city.get("gold", 0) or 0)
+            if merged:
+                # the client only redraws the gold cell when it is told the new
+                # number, so a credit that came from outside has to be announced
+                try:
+                    for msg_type, payload in _change_messages(self):
+                        self.send(msg_type, 1, payload)
+                except Exception:
+                    # a closed or dead writer must not fail the save itself
+                    log.warning("could not push the merged gold to player %s", self.player_id)
 
     def _merge_outside_gold(self):
+        """Adopt gold the database holds that this session did not write.
+
+        Returns True when the value changed, so the caller can tell the client.
+        """
         if self.last_saved_gold is None:
-            return
+            return False
         try:
             db_gold = int(db.load_city(self.player_id).get("gold", 0) or 0)
         except Exception:
-            return
+            return False
         if db_gold == self.last_saved_gold:
-            return
+            return False
         local = int(self.city.get("gold", 0) or 0)
         merged = merged_gold(local, self.last_saved_gold, db_gold)
-        if merged != local:
-            log.info("gold merge player=%s db=%s local=%s -> %s",
-                     self.player_id, db_gold, local, merged)
-            self.city["gold"] = merged
+        if merged == local:
+            return False
+        log.info("gold merge player=%s db=%s local=%s -> %s",
+                 self.player_id, db_gold, local, merged)
+        self.city["gold"] = merged
+        return True
 
     def send(self, msg_type, msg_id, content):
         payload = json.dumps({"t": msg_type, "m": msg_id, "c": content}, separators=(",", ":"))

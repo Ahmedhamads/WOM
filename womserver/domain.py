@@ -138,6 +138,33 @@ def unit_duration(unit_id, level, training=False):
     return 30
 
 
+def gold_center(level):
+    """(pieces per period, period in hours, capacity) for the City Center.
+
+    From the client's own data: gold_production_amount pieces every
+    gold_production_periods_in_hours[level-1] hours, up to gold_capacity held.
+    Level 1 is one piece every three hours, four held.
+    """
+    b = building(10) or {}
+    try:
+        amount = float(b.get("gold_production_amount", 1) or 1)
+    except (TypeError, ValueError):
+        amount = 1.0
+    periods = b.get("gold_production_periods_in_hours") or [3.0]
+    i = max(0, min(len(periods) - 1, int(level) - 1))
+    try:
+        hours = float(periods[i])
+    except (TypeError, ValueError, IndexError):
+        hours = 3.0
+    if hours <= 0:
+        hours = 3.0
+    try:
+        capacity = float(b.get("gold_capacity", 4) or 4)
+    except (TypeError, ValueError):
+        capacity = 4.0
+    return amount, hours, capacity
+
+
 def max_level(type_id):
     b = building(type_id)
     return int(b.get("max_levels", 10)) if b else 10
