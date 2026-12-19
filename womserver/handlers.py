@@ -75,7 +75,10 @@ def authenticate(sess, content):
         bound = db.session_player(content.get("sig"))
         if bound is not None:
             if claimed is not None and claimed != bound:
-                log.warning("socket auth: claimed %s but the session belongs to %s", claimed, bound)
+                # the client often names a stale id here; the session secret is
+                # what decides, so this is information, not a problem
+                log.info("socket auth: client named %s, session binds player %s",
+                         claimed, bound)
             _close_other_session(sess, bound)
             sess.attach(bound)
             return [("authResponse", render.auth(sess.player))]
@@ -116,8 +119,17 @@ def user_status(sess, content):
 
 @handler("status")
 def status(sess, content):
-    return ([("statusNotification", render.status(sess.player, sess.city))]
-            + _change_messages(sess))
+    # A status request is always answered: the client asked, so it gets the city
+    # back even when nothing changed. The counters are still deduped.
+    status_payload = render.status(sess.player, sess.city)
+    sess.last_status_sig = _signature(status_payload)
+    return [("statusNotification", status_payload)] + _change_messages(sess)
+
+
+def _signature(obj):
+    import hashlib
+    import json as _json
+    return hashlib.sha1(_json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _change_messages(sess):
@@ -127,22 +139,46 @@ def _change_messages(sess):
     are what move the numbers on screen; without them gold and points only
     refresh on a full login.
     """
-    return [("goldAmountChangedEventNotification",
-             {"numberOfGolds": int(sess.city.get("gold", 0) or 0)}),
-            ("battlePointsChangedEventNotification",
-             {"battlePoints": int(sess.city.get("battle_points", 0) or 0)}),
-            ("experiencePointsChangedEventNotification",
-             {"experiencePoints": int(sess.city.get("experience", 0) or 0)}),
-            ("reconPointsChangedEventNotification",
-             {"reconPoints": int(sess.city.get("recon_points", 0) or 0)}),
-            ("eventPointsChangedEventNotification",
-             {"eventPoints": int(sess.city.get("event_points", 0) or 0),
-              "maxEventPointsReached": False})]
+    counters = {
+        "goldAmountChangedEventNotification":
+            {"numberOfGolds": int(sess.city.get("gold", 0) or 0)},
+        "battlePointsChangedEventNotification":
+            {"battlePoints": int(sess.city.get("battle_points", 0) or 0)},
+        "experiencePointsChangedEventNotification":
+            {"experiencePoints": int(sess.city.get("experience", 0) or 0)},
+        "reconPointsChangedEventNotification":
+            {"reconPoints": int(sess.city.get("recon_points", 0) or 0)},
+        "eventPointsChangedEventNotification":
+            {"eventPoints": int(sess.city.get("event_points", 0) or 0),
+             "maxEventPointsReached": False},
+    }
+    # A push the client has already seen is noise, and noise is what makes the
+    # phone stutter: send a counter only when its number actually moved.
+    last = getattr(sess, "last_counters", None) or {}
+    out = []
+    for msg_type, payload in counters.items():
+        sig = _signature(payload)
+        if last.get(msg_type) != sig:
+            last[msg_type] = sig
+            out.append((msg_type, payload))
+    sess.last_counters = last
+    return out
 
 
 def _after_change(sess):
-    """Successful city mutations push a fresh status plus the counters."""
-    return [("statusNotification", render.status(sess.player, sess.city))] + _change_messages(sess)
+    """A fresh status plus the counters, but only what really changed.
+
+    The client asks for a lot right after it logs in, and answering every one of
+    those with a full city payload is how a phone ends up not responding. A
+    status that renders the same as the last one pushed is dropped.
+    """
+    status = render.status(sess.player, sess.city)
+    sig = _signature(status)
+    out = []
+    if getattr(sess, "last_status_sig", None) != sig:
+        sess.last_status_sig = sig
+        out.append(("statusNotification", status))
+    return out + _change_messages(sess)
 
 
 @handler("constructBuilding")
