@@ -237,8 +237,16 @@ def _change_messages(sess):
         if last.get(msg_type) != sig:
             last[msg_type] = sig
             if msg_type == "goldAmountChangedEventNotification":
+                value = int(payload["numberOfGolds"])
+                previous = getattr(sess, "last_gold_value", None)
+                if previous is not None and abs(value - previous) >= 10000:
+                    # a jump this size is either an admin action or a bug: name it
+                    log.warning("gold jump: player=%s %s -> %s (%+d)",
+                                getattr(sess, "player_id", None), previous, value,
+                                value - previous)
+                sess.last_gold_value = value
                 log.info("gold push: player=%s value=%s",
-                         getattr(sess, "player_id", None), payload["numberOfGolds"])
+                         getattr(sess, "player_id", None), value)
             out.append((msg_type, payload))
     sess.last_counters = last
     return out

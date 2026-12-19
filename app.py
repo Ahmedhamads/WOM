@@ -19,7 +19,7 @@ import socket
 import threading
 
 from womserver import db
-from womserver.httpapi import serve, lang_size
+from womserver.httpapi import BUILD, serve, lang_size
 from womserver.mux import PortMux
 from womserver.tcp import GameServer
 
@@ -99,8 +99,10 @@ def main():
     if dups:
         logging.info("message handlers defined more than once (last module wins): %s",
                      ", ".join(sorted(dups)))
+    # report the build the code actually carries, not a literal that goes stale:
+    # this line is what tells an operator which files are really loaded
     logging.info("ready: HTTP :%s, game socket :%s (build %s)", public_port, tcp_port,
-                 os.environ.get("WOM_BUILD") or "m8")
+                 BUILD)
 
     while True:
         try:

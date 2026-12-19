@@ -5,10 +5,13 @@ offUpgrade, offMove, offCancel, offRecycle), but against the shared server-side
 city and the real balance data from the client's domain file.
 """
 
+import logging
 import os
 
 from . import domain, eventitems
 from .world import bump, bump_produced, find_building, now_ms
+
+log = logging.getLogger("wom.city")
 
 RES_KEYS = ("1", "2", "3", "4")
 
@@ -153,10 +156,28 @@ def _duration_ms(duration_s, city):
     return int(round(int(duration_s) * 1000 * eventitems.build_speed(city)))
 
 
+MAX_ELAPSED_MS = 7 * 24 * 3_600_000     # a week: longer than that is a bad save
+
+
 def produce(city, ts=None):
-    """Accrue resource production for the time since the last tick."""
+    """Accrue resource production for the time since the last tick.
+
+    The elapsed window is clamped and a nonsense timestamp is replaced: a save
+    whose prod_ms is 0, in the future or from another epoch must not be read as
+    "half a million hours passed", which would mint resources and gold without
+    limit.
+    """
     ts = ts if ts is not None else now_ms()
-    last = int(city.get("prod_ms") or ts)
+    last = int(city.get("prod_ms") or 0)
+    if last <= 0 or last > ts or (ts - last) > 30 * 24 * 3_600_000:
+        # 0, the future, or another epoch: this is not a real "away" period
+        if last:
+            log.warning("prod_ms looks wrong (%s, now %s): starting from now", last, ts)
+        last = ts
+        city["prod_ms"] = ts
+    elif (ts - last) > MAX_ELAPSED_MS:
+        # a real absence, but only a week of it is credited
+        last = ts - MAX_ELAPSED_MS
     elapsed_ms = ts - last
     city["prod_ms"] = ts
     if elapsed_ms <= 0:
