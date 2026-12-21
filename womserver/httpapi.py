@@ -75,7 +75,7 @@ SILENT_WAV = _silent_wav()
 # a new build.
 AUDIO_MODE = (os.environ.get("WOM_AUDIO_MODE") or "404").strip().lower()
 # which zip is running, so a stale deployment is visible in the log and in /diag
-BUILD = (os.environ.get("WOM_BUILD") or "m35").strip()
+BUILD = (os.environ.get("WOM_BUILD") or "m36").strip()
 
 # Remote assets: the client asks the server for art and sound under this prefix.
 # We serve none of it. The client answers a 404 for an asset it needs by asking
@@ -466,6 +466,9 @@ def make_handler(public_host, tcp_port):
             if path.startswith("/admin/repair"):
                 self._admin_repair()
                 return
+            if path.startswith("/admin/capacity"):
+                self._admin_capacity()
+                return
             if path.startswith("/admin/level"):
                 self._admin_level()
                 return
@@ -500,6 +503,34 @@ def make_handler(public_host, tcp_port):
             self._status = 200
             self._size = self._json({"ok": True, "build": BUILD, "repair": state})
             self._note = "admin repair on=%s" % state
+
+        def _admin_capacity(self):
+            """Change the capacity multiplier without a restart.
+
+            GET /admin/capacity?x=10
+            """
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            if not self._admin_ok():
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "admin key required"}, 403)
+                return
+            raw = (qs.get("x") or qs.get("multiplier") or [""])[0]
+            from . import eventitems
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                self._status = 400
+                self._size = self._json({"ok": False, "build": BUILD,
+                                         "error": "x must be a number",
+                                         "current": eventitems.capacity_multiplier()}, 400)
+                return
+            applied = eventitems.set_capacity_multiplier(value)
+            log.info("admin: capacity multiplier set to x%s", applied)
+            self._status = 200
+            self._size = self._json({"ok": True, "build": BUILD,
+                                     "capacity_multiplier": applied,
+                                     "note": "applies on the next tick for every player"})
+            self._note = "admin capacity x=%s" % applied
 
         def _admin_level(self):
             """Put a player at a given level, the way the client measures it.
@@ -704,6 +735,7 @@ def make_handler(public_host, tcp_port):
             self._size = self._json({
                 "ok": True, "build": BUILD, "player": pid,
                 "capacity_bare": bare,
+                "capacity_multiplier": eventitems.capacity_multiplier(),
                 "capacity_total": total,
                 "per_resource_cap": total >> 2,
                 "store_boosts": boosts,
@@ -909,6 +941,11 @@ def make_handler(public_host, tcp_port):
         def _bootstrap(self, form):
             action = form.get("action", "")
             self._note = "action=%s" % (action or "-")
+            if os.environ.get("WOM_INSECURE") != "1":
+                # the old web login hands out any account to anyone
+                self._status = 403
+                self._size = self._json({"ok": False, "error": "disabled"}, 403)
+                return
             if action == "getMobileUsers":
                 self._status = 200
                 self._size = self._json(db.all_player_ids())

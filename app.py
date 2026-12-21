@@ -101,6 +101,9 @@ def main():
                      ", ".join(sorted(dups)))
     # report the build the code actually carries, not a literal that goes stale:
     # this line is what tells an operator which files are really loaded
+    from womserver import eventitems as _items
+    logging.info("capacity multiplier: x%s (WOM_CAPACITY_MULTIPLIER, default 10)",
+                 _items.capacity_multiplier())
     logging.info("ready: HTTP :%s, game socket :%s (build %s)", public_port, tcp_port,
                  BUILD)
 

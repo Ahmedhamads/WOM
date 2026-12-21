@@ -19,6 +19,10 @@ def main():
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     db.init_db()
+    # the balance knob, printed so an operator can see which number is live
+    from womserver import eventitems
+    logging.info("capacity multiplier: x%s (WOM_CAPACITY_MULTIPLIER, default 10)",
+                 eventitems.capacity_multiplier())
     httpd = serve(PUBLIC_HOST, TCP_PORT, port=HTTP_PORT)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
