@@ -25,6 +25,7 @@ The challenge itself is the arithmetic question the previous build already
 issued, and the answer lives in the database with a short life.
 """
 
+import os
 import random
 import time
 from collections import deque
@@ -145,6 +146,9 @@ def pending(sess):
 
 def blocks(sess, msg_type):
     """True when this message has to wait for the challenge to be answered."""
+    if os.environ.get("WOM_CAPTCHA") != "1":
+        # the client never shows the popup, so gating would just lock players out
+        return False
     return msg_type in GATED and pending(sess) is not None
 
 

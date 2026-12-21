@@ -9,7 +9,9 @@ Only the boot path is implemented so far; anything else is logged and refused so
 it shows up loudly instead of corrupting client state.
 """
 
+import json
 import logging
+import os
 
 from . import anticheat, eventitems
 from . import city as cityrules
@@ -95,6 +97,12 @@ def authenticate(sess, content):
             return [("authResponse", render.auth(sess.player))]
         if claimed is not None:
             log.warning("socket auth without a valid session secret (player %s)", claimed)
+    if os.environ.get("WOM_INSECURE") != "1":
+        payload = dict(render.auth({"id": 0, "name": ""}))
+        payload.update({"resultCode": 1, "success": False,
+                        "resultMessage": "Please sign in again"})
+        return [("authResponse", payload)]
+    # development only: trust the id the caller names
     gameid = None
     if isinstance(content, dict):
         for key in ("gameid", "gameUid", "gid", "user", "plyr", "playerId", "id"):
@@ -123,6 +131,9 @@ def chat_authenticate(sess, content):
         pid = int(content.get("guid") or 0)
     except (TypeError, ValueError):
         pid = 0
+    # chat carries no secret, so only a player with a signed-in game socket may bind
+    if os.environ.get("WOM_INSECURE") != "1" and pid not in ONLINE:
+        pid = 0
     if pid > 0:
         sess.chat_player_id = pid
         # the name the client sends here is the fallback when the account has
@@ -133,8 +144,8 @@ def chat_authenticate(sess, content):
     else:
         log.info("chat socket authenticated without a usable guid: %r", content.get("guid"))
     return [("chatAuthenticateResponse", {
-        "resultCode": 0,
-        "success": True,
+        "resultCode": 0 if pid > 0 else 1,
+        "success": pid > 0,
         "remainingDuration": -1,
         "filteredWords": {"lang": "en", "wholeWords": [], "insideWords": []},
     })]

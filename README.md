@@ -244,3 +244,11 @@ the routing decision, so a run from the phone shows exactly what arrived.
 
 The game server still listens on WOM_TCP_PORT as well, so a host that does
 publish both ports keeps working either way.
+
+## Security switches
+
+- Default: socket login needs the session `sig` from HTTP authenticate; chat needs a signed-in game socket; `/ab/api` web login is off.
+- `WOM_INSECURE=1`: trust any player id (local testing only, needed by tools/smoke_session.py).
+- `WOM_CAPTCHA=1`: hold actions behind the captcha (the client shows no popup).
+
+Tests: `python3 -m unittest discover tests`

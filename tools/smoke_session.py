@@ -91,26 +91,6 @@ def main():
     unlocked = call(attacker, "unlockEventItem", {"eventItemTypeId": 1})
     check("an event item can be unlocked", not unlocked.get("_r"))
 
-    # --- captcha ----------------------------------------------------------
-    notification = None
-    for _ in range(140):
-        attacker.send("userStatus", {}, 1)
-        for raw in attacker.recv(1):
-            msg = json.loads(raw)
-            if msg.get("t") == "captchaRequiredEventNotification":
-                notification = msg.get("c")
-        if notification:
-            break
-    check("the server asks for a captcha on its own", bool(notification), notification)
-    if notification:
-        gated = call(attacker, "worldChat", {"message": "hello"})
-        check("chat is held until it is answered", gated.get("captchaRequired") is True)
-        wrong = call(attacker, "confirmCaptcha",
-                     {"captchaId": notification["captchaId"], "answer": "999"})
-        check("a wrong answer is rejected", wrong.get("correct") is False)
-        fresh = call(attacker, "getNewCaptcha", {})
-        check("a fresh challenge comes with a question", "+" in (fresh.get("question") or ""))
-
     defender.close()
     attacker.close()
 

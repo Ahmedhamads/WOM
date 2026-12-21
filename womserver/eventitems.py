@@ -181,11 +181,41 @@ def bare_capacity(city):
     return int(round(cap))
 
 
+# A server-wide balance knob: the pile curve times this. It exists because the
+# pile alone tops out at 962,500 per resource, which is short of the late City
+# Center levels unless a player builds several piles.
+CAPACITY_MULTIPLIER = [None]
+
+
+def capacity_multiplier():
+    """How much the computed capacity is multiplied by, from the environment.
+
+    WOM_CAPACITY_MULTIPLIER (or CAPACITY_MULTIPLIER) wins; the default is 10.
+    """
+    if CAPACITY_MULTIPLIER[0] is None:
+        raw = (os.environ.get("WOM_CAPACITY_MULTIPLIER")
+               or os.environ.get("CAPACITY_MULTIPLIER") or "10").strip()
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 10.0
+        if value <= 0:
+            value = 1.0
+        CAPACITY_MULTIPLIER[0] = value
+    return CAPACITY_MULTIPLIER[0]
+
+
+def set_capacity_multiplier(value):
+    """Change it at runtime, so a restart is not needed to try another number."""
+    CAPACITY_MULTIPLIER[0] = max(0.1, float(value))
+    return CAPACITY_MULTIPLIER[0]
+
+
 def apply_capacity(city):
     """Recompute the stored capacity after a building or a boost changed."""
     bare = bare_capacity(city)
     count = int(city.get("stockpile_boost_count", 0) or 0)
-    total = int(round(bare * (1 + 0.1 * count)))
+    total = int(round(bare * capacity_multiplier() * (1 + 0.1 * count)))
     changed = int(city.get("total_resource_capacity", 0) or 0) != total
     city["capacity_bare"] = bare
     city["total_resource_capacity"] = total
