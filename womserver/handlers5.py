@@ -47,25 +47,16 @@ def get_tournaments_page(sess, content):
 
 @handler("tournamentAttack")
 def tournament_attack(sess, content):
-    """A tournament attack is a normal battle that also scores for the alliance."""
-    content = content or {}
-    target = int(content.get("defenderGameUid", 0) or content.get("gameUid", 0) or 0)
-    if target <= 0 or target == int(sess.player_id):
-        return [("tournamentAttackResponse", render.refuse("No eligible target"))]
-    defender = db.get_or_create_player(target)
-    dcity = db.load_city(target)
-    info = content.get("info") or {}
-    report, star = combat.resolve(
-        sess.city, dcity, info, sess.city.get("owner_level", 1), dcity.get("owner_level", 1))
-    db.save_city(target, dcity)
-    _push_changes(db.refresh_online_city(target))
-    alliance = db.alliance_of(sess.player_id)
-    points = star * 20
-    if alliance and points:
-        db.add_tournament_points(alliance["id"], points)
-    return [("tournamentAttackResponse", {"resultCode": 0, "resultMessage": "",
-                                          "star": star, "tournamentPoints": points,
-                                          "battleReport": report})] + _after_change(sess)
+    """A normal battle against a random player, flagged as tournament.
+
+    The request names no target, and the client only understands
+    startAttackResponse; endAttack scores the alliance points.
+    """
+    from .handlers import quick_attack
+    name, payload = quick_attack(sess, {})[0]
+    if payload.get("resultCode") == 0:
+        payload["tournamentAttack"] = True
+    return [(name, payload)]
 
 
 # ---------------------------------------------------------------------- captcha

@@ -127,11 +127,6 @@ def get_tournaments_page(sess, content):
                                             "totalPageCount": 1, "isLastPage": True})]
 
 
-@handler("tournamentAttack")
-def tournament_attack(sess, content):
-    return [("tournamentAttackResponse", render.refuse("No tournament is running"))]
-
-
 # ------------------------------------------------------------- visiting a player
 @handler("startVisitingCity")
 def start_visiting_city(sess, content):
@@ -142,6 +137,10 @@ def start_visiting_city(sess, content):
     city = db.load_city(pid)
     return [("startVisitingCityResponse", {"resultCode": 0, "resultMessage": "",
                                            "guid": cityrules.now_ms(),
+                                           # without the owner triple the client
+                                           # never finishes loading the city
+                                           "plyr": [pid, None, render.avatar(other.get("name"))],
+                                           "interactable": False,
                                            "view": render.status(other, city)})]
 
 
