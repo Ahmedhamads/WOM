@@ -428,3 +428,31 @@ def complete_jobs(city):
         city["construction_jobs"].remove(j)
         done.append(j)
     return done
+
+
+def grant_starter_army(city, unit=10, wanted=10):
+    """One-time army so a new player can attack. The client refuses to send
+    startAttack with no units, and it can only house them in a finished
+    Mercenary Barracks (type 19), so without one nothing is granted."""
+    if city.get("starter_army") or any(int(v) > 0 for v in (city.get("units") or {}).values()):
+        return 0
+    from . import domain
+    rooms = [b for b in city.get("buildings", [])
+             if int(b.get("y", 0)) == 19 and b.get("c") and int(b.get("l", 0)) > 0]
+    if not rooms:
+        return 0
+    data = domain.load()
+    space = next(u for u in data["units"] if u["id"] == unit)
+    space = (space.get("spaces_per_level") or space.get("spaces") or [10])
+    space = int(space[0] if isinstance(space, list) else space)
+    camp = next(b for b in data["buildings"] if b["id"] == 19)
+    capacity = camp.get("mercenary_capacities_per_level") or [wanted * space] 
+    total = sum(int(capacity[min(int(b["l"]), len(capacity)) - 1]) for b in rooms)
+    count = min(wanted, total // max(space, 1))
+    if count > 0:
+        city["units"] = {str(unit): count}
+        city.setdefault("unit_levels", {}).setdefault(str(unit), 1)
+        if int(city["unit_levels"][str(unit)]) < 1:
+            city["unit_levels"][str(unit)] = 1
+        city["starter_army"] = True
+    return count

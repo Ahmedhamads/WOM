@@ -94,6 +94,8 @@ def authenticate(sess, content):
                          claimed, bound)
             _close_other_session(sess, bound)
             sess.attach(bound)
+            if cityrules.grant_starter_army(sess.city):
+                sess.save()
             return [("authResponse", render.auth(sess.player))]
         if claimed is not None:
             log.warning("socket auth without a valid session secret (player %s)", claimed)
