@@ -6,7 +6,7 @@ sends during a battle.
 import logging
 
 from . import city as cityrules
-from . import db, domain, quests, render
+from . import db, domain, quests, render, world
 from .handlers import HANDLERS, _after_change, chat_deliver, chat_identity, chat_line, handler
 from .registry import CHAT_ONLINE, ONLINE
 
@@ -134,7 +134,7 @@ def start_visiting_city(sess, content):
     if pid <= 0 or pid == int(sess.player_id):
         return [("startVisitingCityResponse", render.refuse("No such city"))]
     other = db.get_or_create_player(pid)
-    city = db.load_city(pid)
+    city = world.ensure(db.load_city(pid))
     return [("startVisitingCityResponse", {"resultCode": 0, "resultMessage": "",
                                            "guid": cityrules.now_ms(),
                                            # without the owner triple the client
