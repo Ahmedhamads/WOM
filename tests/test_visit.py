@@ -11,6 +11,7 @@ class Visit(Base):
         out = call(c, "startVisitingCity", {"gameUid": "2"}, "startVisitingCityResponse")
         self.assertEqual(out["plyr"][0], 2)
         self.assertIn("cityStatus", out["view"])
+        self.assertFalse(any(b["c"] for b in out["view"]["cityStatus"]["buildings"]))
         out = call(c, "tournamentAttack", {}, "startAttackResponse")
         self.assertEqual(out["resultCode"], 0)
         self.assertTrue(out["tournamentAttack"])
